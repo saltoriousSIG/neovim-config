@@ -6,11 +6,11 @@
 local M = {}
 
 local uv = vim.uv or vim.loop
-local ns_flash = vim.api.nvim_create_namespace("sigi_pair_follow_flash")
-local ns_steer = vim.api.nvim_create_namespace("sigi_pair_follow_steer")
-local ns_hud = vim.api.nvim_create_namespace("sigi_pair_follow_hud")
-local ns_ui = vim.api.nvim_create_namespace("sigi_pair_follow_ui")
-local augroup = vim.api.nvim_create_augroup("SigiPairFollow", { clear = true })
+local ns_flash = vim.api.nvim_create_namespace("pair_follow_flash")
+local ns_steer = vim.api.nvim_create_namespace("pair_follow_steer")
+local ns_hud = vim.api.nvim_create_namespace("pair_follow_hud")
+local ns_ui = vim.api.nvim_create_namespace("pair_follow_ui")
+local augroup = vim.api.nvim_create_augroup("PairFollow", { clear = true })
 
 local FLASH_MS = 2200
 local DEBOUNCE_MS = 150
