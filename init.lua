@@ -9,6 +9,7 @@ require "sigi.autopairs"
 require "sigi.gitsigns"
 require "sigi.comment"
 require "sigi.harpoon"
+require "sigi.pair_follow"
 
 vim.cmd("source ~/.config/nvim/coc.vim")
 -- Set gofmt command to goimports
