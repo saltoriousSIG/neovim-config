@@ -55,6 +55,7 @@ local state = {
   flash_timers = {}, -- bufnr -> uv_timer
   notes = {}, -- list of { id, rel, l1, l2, text, snippet, status, created_at }
   tmux_target = nil, -- { pane_id, label }
+  review_rev = nil, -- active diffview rev range (e.g. "HEAD~1..HEAD") when opened via M.review
 }
 
 -- ── Highlights (Catppuccin-friendly, high contrast over transparent Normal) ──
@@ -1027,11 +1028,49 @@ end
 
 -- ── Async Line Steering (Floating Prompt + Queue + Inline Pin + Tmux/Clip) ───
 
+local function active_diffview()
+  local ok, lib = pcall(require, "diffview.lib")
+  if not ok or not lib or not lib.get_current_view then return nil end
+  local okv, view = pcall(lib.get_current_view)
+  return okv and view or nil
+end
+
+local function resolve_buffer_location(buf, name)
+  local dv = active_diffview()
+  local in_diffview = dv ~= nil or name:sub(1, 11) == "diffview://"
+  if name:sub(1, 11) == "diffview://" then
+    if name:find("DiffviewFilePanel", 1, true) or name:find("DiffviewFileHistoryPanel", 1, true) then
+      return nil
+    end
+    local root = (dv and dv.adapter and dv.adapter.ctx and dv.adapter.ctx.toplevel) or current_root()
+    local rel = dv and dv.cur_entry and dv.cur_entry.path or nil
+    if not rel then
+      rel = name:match("^diffview://.-/%.git/[^/]+/(.+)$")
+    end
+    if not rel or rel == "null" then return nil end
+    return {
+      rel = rel,
+      abs = root .. "/" .. rel,
+      root = root,
+      in_diffview = true,
+    }
+  end
+  if name == "" then return nil end
+  local root = (dv and dv.adapter and dv.adapter.ctx and dv.adapter.ctx.toplevel) or current_root()
+  return {
+    rel = to_rel(name, root),
+    abs = name,
+    root = root,
+    in_diffview = in_diffview,
+  }
+end
+
 local function capture_target_range(is_visual)
   local buf = vim.api.nvim_get_current_buf()
   local name = vim.api.nvim_buf_get_name(buf)
-  if name == "" then
-    notify("Save or open a file first to attach a line note", vim.log.levels.WARN)
+  local loc = resolve_buffer_location(buf, name)
+  if not loc or not loc.rel then
+    notify("Open a file (or Diffview pane) first to steer or explain", vim.log.levels.WARN)
     return nil
   end
   local l1, l2
@@ -1052,12 +1091,14 @@ local function capture_target_range(is_visual)
   local snippet_lines = vim.api.nvim_buf_get_lines(buf, l1 - 1, math.min(l2, l1 + 11), false)
   return {
     buf = buf,
-    abs = name,
-    rel = to_rel(name),
-    ft = vim.bo[buf].filetype or "",
+    abs = loc.abs,
+    rel = loc.rel,
+    root = loc.root,
+    ft = vim.bo[buf].filetype ~= "" and vim.bo[buf].filetype or (vim.filetype.match({ filename = loc.abs }) or ""),
     l1 = l1,
     l2 = l2,
     snippet = table.concat(snippet_lines, "\n"),
+    in_diffview = loc.in_diffview,
   }
 end
 
@@ -1248,44 +1289,69 @@ local function close_explain_win()
 end
 
 local function build_explain_prompt(ctx, question)
-  local buf = ctx.buf
-  local max_l = vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_buf_line_count(buf) or ctx.l2
-  local c1 = math.max(1, ctx.l1 - 20)
-  local c2 = math.min(max_l, ctx.l2 + 20)
-  local ctx_lines = vim.api.nvim_buf_is_valid(buf)
-    and vim.api.nvim_buf_get_lines(buf, c1 - 1, c2, false) or {}
-  local numbered = {}
-  for i, l in ipairs(ctx_lines) do
-    local ln = c1 + i - 1
-    local marker = (ln >= ctx.l1 and ln <= ctx.l2) and ">>" or "  "
-    table.insert(numbered, string.format("%s %4d | %s", marker, ln, l))
+  local source_lines = {}
+  if ctx.buf and vim.api.nvim_buf_is_valid(ctx.buf) then
+    source_lines = vim.api.nvim_buf_get_lines(ctx.buf, 0, -1, false)
+  elseif ctx.abs and vim.fn.filereadable(ctx.abs) == 1 then
+    local ok, file_lines = pcall(vim.fn.readfile, ctx.abs)
+    if ok and type(file_lines) == "table" then source_lines = file_lines end
   end
 
-  local diff_out = vim.fn.systemlist({ "git", "-C", current_root(), "diff", "-U2", "--", ctx.rel })
+  local max_l = #source_lines
+  local numbered = {}
+  if max_l > 0 then
+    local c1 = math.max(1, ctx.l1 - 20)
+    local c2 = math.min(max_l, ctx.l2 + 20)
+    for ln = c1, c2 do
+      local marker = (ln >= ctx.l1 and ln <= ctx.l2) and ">>" or "  "
+      table.insert(numbered, string.format("%s %4d | %s", marker, ln, source_lines[ln] or ""))
+    end
+  end
+
+  local root = ctx.root or current_root()
+  local diff_out
+  if ctx.in_diffview and state.review_rev and state.review_rev ~= "" then
+    diff_out = vim.fn.systemlist({ "git", "-C", root, "diff", "-U3", state.review_rev, "--", ctx.rel })
+  else
+    diff_out = vim.fn.systemlist({ "git", "-C", root, "diff", "-U3", "HEAD", "--", ctx.rel })
+  end
+  if vim.v.shell_error ~= 0 or #diff_out == 0 then
+    diff_out = vim.fn.systemlist({ "git", "-C", root, "show", "-U3", "--format=", "HEAD", "--", ctx.rel })
+  end
+
   local diff_block = ""
   if vim.v.shell_error == 0 and #diff_out > 0 then
     local trimmed = {}
-    for i = 1, math.min(#diff_out, 80) do table.insert(trimmed, diff_out[i]) end
-    diff_block = "\nRecent git diff for this file:\n```diff\n" .. table.concat(trimmed, "\n") .. "\n```\n"
+    for i = 1, math.min(#diff_out, 100) do table.insert(trimmed, diff_out[i]) end
+    diff_block = "\nGit diff for this file:\n```diff\n" .. table.concat(trimmed, "\n") .. "\n```\n"
   end
+
+  local default_ask = ctx.in_diffview
+    and "Explain why this change was made in the diff, what behavior changed vs before, and flag any subtle bug, edge case, or simplification you spot."
+    or "Briefly explain what the marked lines (>>) do, why they fit this change, and flag any subtle bug/edge case if you spot one."
 
   local ask = question and trim(question) ~= ""
     and ("User question about the marked lines (>>):\n" .. question)
-    or "Briefly explain what the marked lines (>>) do, why they fit this change, and flag any subtle bug/edge case if you spot one."
+    or default_ask
 
-  return table.concat({
-    "You are an async pair-programming sidekick answering from Neovim while another agent works.",
+  local parts = {
+    "You are an async pair-programming code-review sidekick answering from Neovim while another agent works.",
     "Be concise, direct, and scannable (short bullet points, no fluff, plain Markdown).",
     string.format("File: %s (%s), Focus: %s", ctx.rel, ctx.ft ~= "" and ctx.ft or "text", line_range_label(ctx.l1, ctx.l2)),
     "",
     ask,
-    "",
-    "Code context (`>>` marks the selected lines):",
-    "```" .. ctx.ft,
-    table.concat(numbered, "\n"),
-    "```",
-    diff_block,
-  }, "\n")
+  }
+  if #numbered > 0 then
+    table.insert(parts, "")
+    table.insert(parts, "Surrounding code (`>>` marks the selected lines):")
+    table.insert(parts, "```" .. ctx.ft)
+    table.insert(parts, table.concat(numbered, "\n"))
+    table.insert(parts, "```")
+  end
+  if diff_block ~= "" then
+    table.insert(parts, diff_block)
+  end
+  return table.concat(parts, "\n")
 end
 
 local function open_explain_popup(ctx, cli, title_prefix)
@@ -1646,16 +1712,18 @@ local function build_panel_contents(inner_w)
   push("")
   push(divider, { { 0, #divider, "PairFollowDivider" } })
 
-  -- Highlighted 4-key reference strip
-  local k1, l1 = "<Space>pp", " live   "
-  local k2, l2 = "<Space>pt", " hub   "
-  local k3, l3 = "<Space>ps", " steer   "
-  local k4, l4 = "<Space>pe", " explain"
-  local hint = "  " .. k1 .. l1 .. k2 .. l2 .. k3 .. l3 .. k4 .. l4
+  -- Highlighted 5-key reference strip
+  local k1, l1 = "<Space>pp", " live  "
+  local k2, l2 = "<Space>pt", " hub  "
+  local k3, l3 = "<Space>pr", " review  "
+  local k4, l4 = "<Space>ps", " steer  "
+  local k5, l5 = "<Space>pe", " explain"
+  local hint = "  " .. k1 .. l1 .. k2 .. l2 .. k3 .. l3 .. k4 .. l4 .. k5 .. l5
   local c1 = 2
   local c2 = c1 + #k1 + #l1
   local c3 = c2 + #k2 + #l2
   local c4 = c3 + #k3 + #l3
+  local c5 = c4 + #k4 + #l4
   push(hint, {
     { c1, c1 + #k1, "PairFollowKeyAccent" },
     { c1 + #k1, c2, "PairFollowDim" },
@@ -1664,7 +1732,9 @@ local function build_panel_contents(inner_w)
     { c3, c3 + #k3, "PairFollowKeyAccent" },
     { c3 + #k3, c4, "PairFollowDim" },
     { c4, c4 + #k4, "PairFollowKeyAccent" },
-    { c4 + #k4, #hint, "PairFollowDim" },
+    { c4 + #k4, c5, "PairFollowDim" },
+    { c5, c5 + #k5, "PairFollowKeyAccent" },
+    { c5 + #k5, #hint, "PairFollowDim" },
   })
 
   -- Bottom padding
@@ -1676,6 +1746,7 @@ end
 local function panel_footer(w)
   return build_footer({
     { "⏎", "open" },
+    { "r", "review" },
     { "d", "diff" },
     { "p", "pause" },
     { "t", "tmux" },
@@ -1691,9 +1762,9 @@ refresh_panel = function()
   if not state.panel_buf or not vim.api.nvim_buf_is_valid(state.panel_buf) then return end
 
   local cur_pos = vim.api.nvim_win_get_cursor(state.panel_win)
-  local w = float_dims(78, 12, 54, 8)
+  local w = float_dims(86, 12, 54, 8)
   local lines, hls, items, selectable = build_panel_contents(w)
-  local _, h = float_dims(78, #lines, 54, 8)
+  local _, h = float_dims(86, #lines, 54, 8)
   state.panel_items = items
 
   vim.bo[state.panel_buf].modifiable = true
@@ -1738,9 +1809,9 @@ function M.tree()
   vim.bo[buf].buftype = "nofile"
   state.panel_buf = buf
 
-  local w = float_dims(78, 12, 54, 8)
+  local w = float_dims(86, 12, 54, 8)
   local lines, hls, items, selectable = build_panel_contents(w)
-  local _, h = float_dims(78, #lines, 54, 8)
+  local _, h = float_dims(86, #lines, 54, 8)
   state.panel_items = items
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   vim.bo[buf].modifiable = false
@@ -1836,6 +1907,10 @@ function M.tree()
   end, mopts)
 
   vim.keymap.set("n", "p", function() M.toggle_pause() end, mopts)
+  vim.keymap.set("n", "r", function()
+    close_panel()
+    M.review()
+  end, mopts)
   vim.keymap.set("n", "f", function() M.toggle() end, mopts)
   vim.keymap.set("n", "s", function() M.flush_steers() end, mopts)
   vim.keymap.set("n", "y", function()
@@ -1900,6 +1975,103 @@ function M.tree()
   end
 end
 
+-- ── Code Review via diffview.nvim (:Pair review [ref] / <Space>pr) ──────────
+
+local function setup_diffview()
+  local ok, diffview = pcall(require, "diffview")
+  if not ok then return end
+  local has_devicons = pcall(require, "nvim-web-devicons")
+  diffview.setup({
+    enhanced_diff_hl = true,
+    use_icons = has_devicons,
+    view = {
+      default = { layout = "diff2_horizontal" },
+    },
+    file_panel = {
+      listing_style = "tree",
+      win_config = { position = "left", width = 32 },
+    },
+    keymaps = {
+      file_panel = {
+        { "n", "q", "<cmd>DiffviewClose<cr>", { desc = "Close Diffview" } },
+      },
+      file_history_panel = {
+        { "n", "q", "<cmd>DiffviewClose<cr>", { desc = "Close Diffview" } },
+      },
+    },
+  })
+end
+
+setup_diffview()
+
+local function detect_base_branch(root)
+  local sym = vim.fn.systemlist({ "git", "-C", root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD" })
+  if vim.v.shell_error == 0 and sym[1] and sym[1] ~= "" then
+    return sym[1]:gsub("^origin/", "")
+  end
+  for _, cand in ipairs({ "main", "master" }) do
+    vim.fn.systemlist({ "git", "-C", root, "rev-parse", "--verify", "--quiet", cand })
+    if vim.v.shell_error == 0 then return cand end
+  end
+  return "HEAD"
+end
+
+function M.review(ref)
+  if vim.fn.exists(":DiffviewOpen") ~= 2 then
+    notify("diffview.nvim is not installed — run :PackerInstall and restart Neovim", vim.log.levels.WARN)
+    return
+  end
+
+  local cur_view = active_diffview()
+  if cur_view and (not ref or ref == "") then
+    state.review_rev = nil
+    vim.cmd("DiffviewClose")
+    return
+  elseif cur_view then
+    vim.cmd("DiffviewClose")
+  end
+
+  local root = current_root()
+  if #state.notes == 0 then load_notes_for_root(root) end
+
+  if ref and trim(ref) ~= "" then
+    local target = trim(ref)
+    state.review_rev = target
+    vim.cmd("DiffviewOpen " .. target)
+    return
+  end
+
+  -- Auto-detect best diff target: working tree -> branch vs main/master -> last commit
+  local status = vim.fn.systemlist({ "git", "-C", root, "status", "--porcelain" })
+  if vim.v.shell_error == 0 and #status > 0 then
+    state.review_rev = nil
+    vim.cmd("DiffviewOpen")
+    return
+  end
+
+  local base = detect_base_branch(root)
+  if base ~= "HEAD" then
+    local bdiff = vim.fn.systemlist({ "git", "-C", root, "diff", "--name-only", base .. "...HEAD" })
+    if vim.v.shell_error == 0 and #bdiff > 0 then
+      state.review_rev = base .. "...HEAD"
+      vim.cmd("DiffviewOpen " .. state.review_rev)
+      notify("PairReview: branch changes (" .. state.review_rev .. ")")
+      return
+    end
+  end
+
+  vim.fn.systemlist({ "git", "-C", root, "rev-parse", "--verify", "--quiet", "HEAD~1" })
+  if vim.v.shell_error == 0 then
+    state.review_rev = "HEAD~1..HEAD"
+    vim.cmd("DiffviewOpen HEAD~1..HEAD")
+    notify("PairReview: working tree clean — showing last commit (HEAD~1..HEAD)")
+    return
+  end
+
+  state.review_rev = nil
+  vim.cmd("DiffviewOpen")
+end
+
 -- ── Diff & Statusline Helpers ────────────────────────────────────────────────
 
 function M.diff()
@@ -1961,12 +2133,13 @@ vim.api.nvim_create_autocmd("InsertEnter", {
   end,
 })
 
--- ── User Commands & Keymaps (4 core keys; everything else lives in <Space>pt) ─
+-- ── User Commands & Keymaps (5 core keys; everything else lives in <Space>pt) ─
 
 local SUBCOMMANDS = {
   toggle  = function() M.toggle() end,
   pause   = function() M.toggle_pause() end,
   hub     = function() M.tree() end,
+  review  = function() M.review() end,
   steer   = function() M.steer(false) end,
   explain = function() M.explain(false) end,
   diff    = function() M.diff() end,
@@ -1975,16 +2148,21 @@ local SUBCOMMANDS = {
 }
 
 vim.api.nvim_create_user_command("Pair", function(o)
-  local arg = trim(o.args)
-  if arg == "" then
+  local raw = trim(o.args)
+  if raw == "" then
     M.toggle()
-  elseif SUBCOMMANDS[arg] then
-    SUBCOMMANDS[arg]()
+    return
+  end
+  local cmd, rest = raw:match("^(%S+)%s*(.*)$")
+  if cmd == "review" then
+    M.review(rest ~= "" and rest or nil)
+  elseif SUBCOMMANDS[cmd] then
+    SUBCOMMANDS[cmd]()
   else
-    M.start(arg)
+    M.start(raw)
   end
 end, {
-  nargs = "?",
+  nargs = "*",
   complete = function(lead)
     local keys = vim.tbl_keys(SUBCOMMANDS)
     table.sort(keys)
@@ -1999,6 +2177,7 @@ end, { nargs = "?" })
 -- Uses <leader>p* (leaves <leader>pf for Harpoon nav_prev and <leader>l* for CoC)
 vim.keymap.set("n", "<leader>pp", M.toggle, { silent = true, desc = "Pair: Toggle live follow" })
 vim.keymap.set("n", "<leader>pt", M.tree, { silent = true, desc = "Pair: Open hub (files, notes, actions)" })
+vim.keymap.set("n", "<leader>pr", function() M.review() end, { silent = true, desc = "Pair: Review full diff" })
 vim.keymap.set("n", "<leader>ps", function() M.steer(false) end, { silent = true, desc = "Pair: Steer line" })
 vim.keymap.set("x", "<leader>ps", function() M.steer(true) end, { silent = true, desc = "Pair: Steer selection" })
 vim.keymap.set("n", "<leader>pe", function() M.explain(false) end, { silent = true, desc = "Pair: Explain / ask line (async AI)" })

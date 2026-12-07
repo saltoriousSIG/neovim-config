@@ -121,7 +121,7 @@ return packer.startup(function(use)
 
   --treesitter
   use({
-		"nvim-treesitter/nvim-treesitter"
+		"nvim-treesitter/nvim-treesitter", branch = "master"
 	})
   use "p00f/nvim-ts-rainbow"
 
@@ -129,7 +129,8 @@ return packer.startup(function(use)
   use "prettier/vim-prettier"
 
   use({ "JoosepAlviste/nvim-ts-context-commentstring" })
-  use({ "lewis6991/gitsigns.nvim"})
+  use({ "lewis6991/gitsigns.nvim", tag = "v0.9.0" })
+  use({ "sindrets/diffview.nvim", requires = "nvim-lua/plenary.nvim" })
 
   -- Put this at the end after all plugins
   if PACKER_BOOTSTRAP then
