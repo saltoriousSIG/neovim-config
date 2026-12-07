@@ -5,7 +5,7 @@ end
 
 configs.setup({
 	ensure_installed = "all", -- one of "all" or a list of languages
-	ignore_install = { "" }, -- List of parsers to ignore installing
+	ignore_install = { "ipkg" }, -- List of parsers to ignore installing
 	highlight = {
 		enable = true, -- false will disable the whole extension
 		disable = { "css" }, -- list of language that will be disabled
@@ -15,7 +15,7 @@ configs.setup({
 	},
 	indent = { enable = true, disable = { "python", "css" } },
   rainbow = {
-    enable = true,
+    enable = false, -- archived p00f/nvim-ts-rainbow breaks Neovim 0.10 JS/MJS treesitter queries
     -- disable = { "jsx", "cpp" }, list of languages you want to disable the plugin for
     extended_mode = true, -- Also highlight non-bracket delimiters like html tags, boolean or table: lang -> boolean
     max_file_lines = nil, -- Do not enable for files with more than n lines, int

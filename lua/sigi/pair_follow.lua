@@ -14,13 +14,18 @@ local augroup = vim.api.nvim_create_augroup("SigiPairFollow", { clear = true })
 
 local FLASH_MS = 2200
 local DEBOUNCE_MS = 150
+local MAX_BURST_WAIT_MS = 450
+local POLL_MS = 1200
+local PASS_IDLE_SEC = 35
 local MAX_SNAPSHOT_BYTES = 512 * 1024
 
 local IGNORE = {
   "^%.git/", "/%.git/", "^node_modules/", "/node_modules/",
   "^%.next/", "/%.next/", "^target/", "^%.harness%-runs/",
   "^dist/", "^build/", "^%.venv/", "^__pycache__/", "/__pycache__/",
-  "%.lock$", "%.swp$", "%.swo$", "%.tmp$", "~$", "%.DS_Store$",
+  "^coverage/", "/coverage/", "^%.cache/", "/%.cache/",
+  "%.lock$", "%.log$", "%.swp$", "%.swo$", "%.tmp$", "~$", "%.DS_Store$",
+  "%.tsbuildinfo$", "%.pyc$", "%.sqlite3?$", "%.db%-wal$", "%.db%-shm$",
   "%.png$", "%.jpe?g$", "%.gif$", "%.webp$", "%.ico$", "%.pdf$",
   "%.zip$", "%.tar$", "%.gz$", "%.wasm$", "%.o$", "%.so$", "%.dylib$",
 }
@@ -34,8 +39,19 @@ local state = {
   prev_autochdir = nil,
   watcher = nil,
   debounce = nil,
+  poll_timer = nil,
+  poll_in_flight = false,
   pending_queue = {}, -- ordered deduped rel paths in current debounce window
   pending_set = {},
+  pending_since = nil,
+  file_mtimes = {}, -- rel -> "sec:nsec:size" signature for async safety-net poll
+  ignore_cache = {}, -- rel -> boolean (cached git check-ignore)
+  pass_num = 1,
+  pass_head_sha = nil,
+  last_agent_write_at = nil, -- os.time() of last agent write in current pass
+  last_rel = nil, -- most recently touched file in current pass
+  self_nav_until = 0, -- uv.now() ms to distinguish our own auto-jumps from manual user Harpoon flips
+  user_nav_until = 0, -- uv.now() ms grace period when user manually flips buffers
   queued_jump = nil, -- latest rel path skipped while user was busy/paused
   hud_win = nil,
   hud_buf = nil,
@@ -53,9 +69,18 @@ local state = {
   snapshots = {}, -- rel -> string (previous file text for incremental vim.diff)
   last_self_write = {}, -- rel -> uv.now() ms to ignore our own :w echoes
   flash_timers = {}, -- bufnr -> uv_timer
-  notes = {}, -- list of { id, rel, l1, l2, text, snippet, status, created_at }
+  notes = {}, -- list of { id, rel, l1, l2, text, snippet, status, created_at, hidden }
+  steer_jobs = {}, -- rel -> { job, timer, note_id }
+  steer_spin_frame = 1,
+  cli = nil, -- persisted harness override ("claude" | "agy" | "codex")
+  model = nil, -- persisted model override (nil = harness default)
   tmux_target = nil, -- { pane_id, label }
   review_rev = nil, -- active diffview rev range (e.g. "HEAD~1..HEAD") when opened via M.review
+  nt_watcher = nil, -- standalone uv fs_event watcher keeping NERDTree in sync with disk
+  nt_watcher_root = nil,
+  nt_debounce = nil,
+  nt_refresh_pending = false,
+  nt_last_refresh_ms = 0,
 }
 
 -- ── Highlights (Catppuccin-friendly, high contrast over transparent Normal) ──
@@ -105,6 +130,35 @@ local function setup_highlights()
   hl(0, "PairFollowDim",         { fg = "#6c7086" })
   hl(0, "PairFollowFooterDim",   { fg = "#7f849c", bg = "#181825" })
   hl(0, "PairFollowFooterSep",   { fg = "#45475a", bg = "#181825" })
+
+  -- Diffview theme matching the Catppuccin Mocha side-by-side mockup:
+  -- Left pane (removed/old) = soft rose, Right pane (added/new) = soft green,
+  -- Filler lines = subtle diagonal hatch, Brand-new (A) files = clean Normal (no full-file green haze).
+  hl(0, "PairDiffFiller",              { fg = "#27293c", bg = "NONE" })
+  hl(0, "PairDiffAddLine",             { bg = "#243430" })
+  hl(0, "PairDiffAddText",             { bg = "#2f463d" })
+  hl(0, "PairDiffDelLine",             { bg = "#362430" })
+  hl(0, "PairDiffDelText",             { bg = "#4a2a38" })
+  hl(0, "DiffviewNormal",              { fg = "#cdd6f4", bg = "#181825" })
+  hl(0, "DiffviewEndOfBuffer",         { fg = "#181825", bg = "#181825" })
+  hl(0, "DiffviewCursorLine",          { bg = "#25273a" })
+  hl(0, "DiffviewFilePanelTitle",      { fg = "#b4befe", bold = true })
+  hl(0, "DiffviewFilePanelCounter",    { fg = "#89b4fa", bold = true })
+  hl(0, "DiffviewFilePanelRootPath",   { fg = "#6c7086" })
+  hl(0, "DiffviewFilePanelSelected",   { fg = "#cdd6f4", bold = true })
+  hl(0, "DiffviewFilePanelFileName",   { fg = "#bac2de" })
+  hl(0, "DiffviewFilePanelPath",       { fg = "#6c7086" })
+  hl(0, "DiffviewFilePanelInsertions", { fg = "#a6e3a1" })
+  hl(0, "DiffviewFilePanelDeletions",  { fg = "#f38ba8" })
+  hl(0, "DiffviewStatusAdded",         { fg = "#a6e3a1", bold = true })
+  hl(0, "DiffviewStatusUntracked",     { fg = "#94e2d5", bold = true })
+  hl(0, "DiffviewStatusModified",      { fg = "#f9e2af", bold = true })
+  hl(0, "DiffviewStatusDeleted",       { fg = "#f38ba8", bold = true })
+  hl(0, "PairDiffWinbar",              { fg = "#a6adc8", bg = "#181825" })
+  hl(0, "PairDiffWinbarFile",          { fg = "#cdd6f4", bg = "#181825", bold = true })
+  hl(0, "PairDiffWinbarRev",           { fg = "#89b4fa", bg = "#181825" })
+  hl(0, "PairDiffWinbarNew",           { fg = "#94e2d5", bg = "#181825", bold = true })
+  hl(0, "PairDiffWinbarDim",           { fg = "#6c7086", bg = "#181825" })
 end
 
 setup_highlights()
@@ -246,30 +300,62 @@ local function buf_text(buf)
   return text
 end
 
-local function user_is_busy()
-  local mode = vim.api.nvim_get_mode().mode or "n"
-  if mode:sub(1, 1) ~= "n" then return true, "mode" end
-  local win_cfg = vim.api.nvim_win_get_config(0)
-  if win_cfg and win_cfg.relative and win_cfg.relative ~= "" then return true, "float" end
-  if vim.bo.buftype ~= "" then return true, "special" end
-  if vim.bo.modified then return true, "modified" end
-  return false, nil
+local active_diffview -- forward declaration
+
+local function is_tree_sidebar_buf(buf)
+  local ft = vim.bo[buf].filetype or ""
+  local name = vim.api.nvim_buf_get_name(buf)
+  return ft == "nerdtree" or ft == "netrw" or ft == "NvimTree" or ft == "neo-tree"
+    or name:find("NERD_tree_", 1, true) ~= nil
 end
 
 local function find_normal_win()
   local cur = vim.api.nvim_get_current_win()
   local cfg = vim.api.nvim_win_get_config(cur)
-  if (not cfg.relative or cfg.relative == "") and vim.bo[vim.api.nvim_win_get_buf(cur)].buftype == "" then
+  local cbuf = vim.api.nvim_win_get_buf(cur)
+  if (not cfg.relative or cfg.relative == "") and vim.bo[cbuf].buftype == "" and not is_tree_sidebar_buf(cbuf) then
     return cur
   end
   for _, w in ipairs(vim.api.nvim_list_wins()) do
     local c = vim.api.nvim_win_get_config(w)
     local b = vim.api.nvim_win_get_buf(w)
-    if (not c.relative or c.relative == "") and vim.bo[b].buftype == "" then
+    if (not c.relative or c.relative == "") and vim.bo[b].buftype == "" and not is_tree_sidebar_buf(b) then
       return w
     end
   end
-  return cur
+  return nil
+end
+
+local function ensure_code_win()
+  local win = find_normal_win()
+  if win and vim.api.nvim_win_is_valid(win) then
+    return win
+  end
+  -- If only NERDTree/netrw is open (e.g. launched via `nvim .`), open a clean code split beside it
+  if is_tree_sidebar_buf(vim.api.nvim_get_current_buf()) then
+    pcall(vim.cmd, "botright vnew")
+    return vim.api.nvim_get_current_win()
+  end
+  return vim.api.nvim_get_current_win()
+end
+
+local function user_is_busy()
+  local mode = vim.api.nvim_get_mode().mode or "n"
+  if mode:sub(1, 1) ~= "n" then return true, "mode" end
+  local win_cfg = vim.api.nvim_win_get_config(0)
+  if win_cfg and win_cfg.relative and win_cfg.relative ~= "" then return true, "float" end
+  if active_diffview and active_diffview() ~= nil then return true, "diffview" end
+  local code_win = find_normal_win()
+  if code_win and vim.api.nvim_win_is_valid(code_win) then
+    if vim.bo[vim.api.nvim_win_get_buf(code_win)].modified then return true, "modified" end
+    return false, nil
+  end
+  if is_tree_sidebar_buf(vim.api.nvim_get_current_buf()) then
+    return false, nil
+  end
+  if vim.bo.buftype ~= "" then return true, "special" end
+  if vim.bo.modified then return true, "modified" end
+  return false, nil
 end
 
 local function notify(msg, level)
@@ -285,6 +371,77 @@ local function close_hud()
   state.hud_win = nil
 end
 
+local function is_git_ignored(root, rel)
+  if ignored(rel) then return true end
+  if state.ignore_cache[rel] ~= nil then return state.ignore_cache[rel] end
+  vim.fn.system({ "git", "-C", root, "check-ignore", "-q", "--", rel })
+  local res = (vim.v.shell_error == 0)
+  state.ignore_cache[rel] = res
+  return res
+end
+
+local function git_head_sha(root)
+  local out = vim.fn.systemlist({ "git", "-C", root, "rev-parse", "--verify", "--quiet", "HEAD" })
+  if vim.v.shell_error == 0 and out[1] and out[1] ~= "" then return out[1] end
+  return nil
+end
+
+local function clear_harpoon_for_repo(root)
+  root = (root or current_root()):gsub("/+$", "")
+  pcall(vim.cmd, "silent! cd " .. vim.fn.fnameescape(root))
+  local ok_h, harpoon = pcall(require, "harpoon")
+  local mark = harpoon_mark()
+  local prefix = root .. "/"
+
+  -- Scrub any stale subdirectory keys (e.g. repo/cli) from harpoon.json on disk BEFORE
+  -- harpoon.save() runs refresh_projects_b4update(), otherwise Harpoon restores them from disk.
+  local hfile = vim.fn.stdpath("data") .. "/harpoon.json"
+  if vim.fn.filereadable(hfile) == 1 then
+    local ok_r, lines = pcall(vim.fn.readfile, hfile)
+    if ok_r and #lines > 0 then
+      local ok_d, data = pcall(vim.json.decode, table.concat(lines, "\n"))
+      if ok_d and type(data) == "table" and type(data.projects) == "table" then
+        local changed = false
+        for proj_key, _ in pairs(data.projects) do
+          local norm = tostring(proj_key):gsub("/+$", "")
+          if norm:sub(1, #prefix) == prefix then
+            data.projects[proj_key] = nil
+            changed = true
+          end
+        end
+        if changed then
+          local ok_e, enc = pcall(vim.json.encode, data)
+          if ok_e then pcall(vim.fn.writefile, { enc }, hfile) end
+        end
+      end
+    end
+  end
+
+  if ok_h and type(_G.HarpoonConfig) == "table" and type(_G.HarpoonConfig.projects) == "table" then
+    for proj_key, proj in pairs(_G.HarpoonConfig.projects) do
+      local norm = tostring(proj_key):gsub("/+$", "")
+      if norm == root then
+        if type(proj) == "table" and type(proj.mark) == "table" then
+          proj.mark.marks = {}
+        end
+      elseif norm:sub(1, #prefix) == prefix then
+        _G.HarpoonConfig.projects[proj_key] = nil
+      end
+    end
+  end
+  if mark then pcall(mark.clear_all) end
+  if ok_h and harpoon.save then pcall(harpoon.save) end
+end
+
+local function compact_age(ts)
+  if not ts then return "" end
+  local diff = math.max(0, os.time() - ts)
+  if diff < 4 then return "now" end
+  if diff < 60 then return diff .. "s" end
+  if diff < 3600 then return math.floor(diff / 60) .. "m" end
+  return math.floor(diff / 3600) .. "h"
+end
+
 local function render_hud(badge, detail, kind)
   if not state.active then
     close_hud()
@@ -296,16 +453,88 @@ local function render_hud(badge, detail, kind)
   local badge_str = " " .. badge .. " "
   local suffix = " · <Space>pt "
   local body = detail and (" " .. detail) or ""
-  local full = badge_str .. body .. suffix
+  local hdr_full = badge_str .. body .. suffix
 
-  local max_w = math.max(16, vim.o.columns - 4)
-  local disp_w = vim.fn.strdisplaywidth(full)
-  if disp_w > max_w then
+  local max_w = math.max(24, math.min(62, vim.o.columns - 6))
+  local hdr_w = vim.fn.strdisplaywidth(hdr_full)
+  if hdr_w > max_w then
     local room = math.max(4, max_w - vim.fn.strdisplaywidth(badge_str) - vim.fn.strdisplaywidth(suffix) - 1)
     body = " " .. vim.fn.strcharpart(trim(body), 0, room) .. "…"
-    full = badge_str .. body .. suffix
-    disp_w = vim.fn.strdisplaywidth(full)
+    hdr_full = badge_str .. body .. suffix
+    hdr_w = vim.fn.strdisplaywidth(hdr_full)
   end
+
+  local lines = { hdr_full }
+  local hls = {
+    { 0, 0, #badge_str, badge_hl },
+    { 0, #badge_str + #body, #hdr_full, "PairFollowHudDim" },
+  }
+
+  -- Show compact Live Pass Card rows underneath (up to 6 files) unless inside Diffview
+  local in_dv = active_diffview and active_diffview() ~= nil
+  if not in_dv and #state.batch > 0 then
+    local shown = math.min(#state.batch, 6)
+    -- Show most recent files first so the active file is always visible at the top
+    local ordered = {}
+    for idx, entry in ipairs(state.batch) do
+      table.insert(ordered, { entry = entry, slot = harpoon_slot(entry.rel) or idx })
+    end
+    table.sort(ordered, function(a, b)
+      if (a.entry.updated_at or 0) ~= (b.entry.updated_at or 0) then
+        return (a.entry.updated_at or 0) > (b.entry.updated_at or 0)
+      end
+      return a.slot < b.slot
+    end)
+
+    for i = 1, shown do
+      local item = ordered[i]
+      local e = item.entry
+      local is_cur = (e.rel == state.last_rel)
+      local ptr = is_cur and " ▸ " or "   "
+      local slot_txt = string.format("[%d]", item.slot)
+      local age_txt = compact_age(e.updated_at)
+      local stat_txt = e.is_new and "NEW"
+        or ((e.added and e.added > 0 or e.removed and e.removed > 0)
+          and string.format("+%d -%d", e.added or 0, e.removed or 0) or "")
+      local right_meta = stat_txt ~= "" and (stat_txt .. " " .. age_txt) or age_txt
+      local path_room = math.max(14, max_w - 3 - #slot_txt - 2 - #right_meta - 3)
+      local disp_path = e.rel
+      if vim.fn.strchars(disp_path) > path_room then
+        disp_path = "…" .. vim.fn.strcharpart(disp_path, vim.fn.strchars(disp_path) - (path_room - 1))
+      end
+      local left = ptr .. slot_txt .. " " .. disp_path
+      local gap = math.max(2, max_w - vim.fn.strdisplaywidth(left) - vim.fn.strdisplaywidth(right_meta) - 1)
+      local row = left .. string.rep(" ", gap) .. right_meta .. " "
+      table.insert(lines, row)
+      local lidx = #lines - 1
+      if is_cur then
+        table.insert(hls, { lidx, 0, #ptr, "PairFollowStatAdd" })
+      end
+      table.insert(hls, { lidx, #ptr, #ptr + #slot_txt, "PairFollowSlot" })
+      local path_start = #ptr + #slot_txt + 1
+      table.insert(hls, { lidx, path_start, path_start + #disp_path, is_cur and "PairFollowRepo" or "PairFollowHudNormal" })
+      local meta_start = #left + gap
+      if stat_txt ~= "" then
+        local shl = e.is_new and "PairFollowNew" or "PairFollowStatAdd"
+        table.insert(hls, { lidx, meta_start, meta_start + #stat_txt, shl })
+        table.insert(hls, { lidx, meta_start + #stat_txt, #row, "PairFollowHudDim" })
+      else
+        table.insert(hls, { lidx, meta_start, #row, "PairFollowHudDim" })
+      end
+    end
+
+    if #state.batch > shown then
+      local more = string.format("   … +%d more (<Space>pt)", #state.batch - shown)
+      table.insert(lines, more)
+      table.insert(hls, { #lines - 1, 0, #more, "PairFollowHudDim" })
+    end
+  end
+
+  local width = hdr_w
+  for _, l in ipairs(lines) do
+    width = math.max(width, vim.fn.strdisplaywidth(l))
+  end
+  width = math.min(max_w, math.max(16, width))
 
   if not state.hud_buf or not vim.api.nvim_buf_is_valid(state.hud_buf) then
     state.hud_buf = vim.api.nvim_create_buf(false, true)
@@ -313,25 +542,22 @@ local function render_hud(badge, detail, kind)
     vim.bo[state.hud_buf].buftype = "nofile"
   end
 
-  vim.api.nvim_buf_set_lines(state.hud_buf, 0, -1, false, { full })
+  vim.api.nvim_buf_set_lines(state.hud_buf, 0, -1, false, lines)
   vim.api.nvim_buf_clear_namespace(state.hud_buf, ns_hud, 0, -1)
-  vim.api.nvim_buf_set_extmark(state.hud_buf, ns_hud, 0, 0, {
-    end_col = #badge_str,
-    hl_group = badge_hl,
-  })
-  local suffix_start = #badge_str + #body
-  vim.api.nvim_buf_set_extmark(state.hud_buf, ns_hud, 0, suffix_start, {
-    end_col = #full,
-    hl_group = "PairFollowHudDim",
-  })
+  for _, h in ipairs(hls) do
+    pcall(vim.api.nvim_buf_set_extmark, state.hud_buf, ns_hud, h[1], h[2], {
+      end_col = h[3],
+      hl_group = h[4],
+    })
+  end
 
   local cfg = {
     relative = "editor",
     anchor = "NE",
     row = 1,
     col = vim.o.columns - 2,
-    width = math.min(max_w, math.max(10, disp_w)),
-    height = 1,
+    width = width,
+    height = #lines,
     style = "minimal",
     border = "rounded",
     focusable = false,
@@ -357,9 +583,10 @@ local function refresh_hud_idle(extra)
   local count = #state.batch
   local pending_notes = 0
   for _, n in ipairs(state.notes) do
-    if n.status ~= "sent" then pending_notes = pending_notes + 1 end
+    if n.status == "queued" then pending_notes = pending_notes + 1 end
   end
-  local parts = { repo }
+  local applying_count = vim.tbl_count(state.steer_jobs)
+  local parts = { repo, "pass #" .. tostring(state.pass_num) }
   if extra and extra ~= "" then
     table.insert(parts, extra)
   elseif count > 0 then
@@ -367,11 +594,10 @@ local function refresh_hud_idle(extra)
   else
     table.insert(parts, "watching")
   end
-  if pending_notes > 0 then
+  if applying_count > 0 then
+    table.insert(parts, SPINNER[state.steer_spin_frame] .. " steering")
+  elseif pending_notes > 0 then
     table.insert(parts, string.format("💬%d", pending_notes))
-  end
-  if state.tmux_target then
-    table.insert(parts, "⇄" .. state.tmux_target.pane_id)
   end
   local badge = state.paused and "◐ PAUSED" or "● LIVE"
   render_hud(badge, table.concat(parts, " · "), state.paused and "pause" or "live")
@@ -517,6 +743,7 @@ local function upsert_batch(rel, info)
     entry = { rel = rel, added = 0, removed = 0, is_new = false, last_line = 1, updated_at = os.time() }
     table.insert(state.batch, entry)
     state.batch_idx[rel] = #state.batch
+    if state.root then pcall(vim.cmd, "cd " .. vim.fn.fnameescape(state.root)) end
     local mark = harpoon_mark()
     if mark then pcall(mark.add_file, rel) end
   end
@@ -527,6 +754,7 @@ local function upsert_batch(rel, info)
     if info.last_line ~= nil then entry.last_line = info.last_line end
   end
   entry.updated_at = os.time()
+  state.last_rel = rel
   return harpoon_slot(rel) or state.batch_idx[rel], entry
 end
 
@@ -585,14 +813,25 @@ local function load_notes_for_root(root)
   if vim.fn.filereadable(jsonl_path) ~= 1 then return end
   local ok, lines = pcall(vim.fn.readfile, jsonl_path)
   if not ok then return end
+  local dirty = false
   for _, line in ipairs(lines) do
     if trim(line) ~= "" then
       local dok, obj = pcall(vim.json.decode, line)
       if dok and type(obj) == "table" and obj.rel and obj.text then
+        -- Any in-flight or completed live-steer note from a previous session should not stick inline
+        if obj.status == "applying" then
+          obj.status = "failed"
+          obj.hidden = true
+          dirty = true
+        elseif (obj.status == "applied" or obj.status == "answered" or obj.status == "failed") and not obj.hidden then
+          obj.hidden = true
+          dirty = true
+        end
         table.insert(state.notes, obj)
       end
     end
   end
+  if dirty then persist_notes() end
 end
 
 local function render_steer_marks_for_buf(buf)
@@ -606,10 +845,25 @@ local function render_steer_marks_for_buf(buf)
   if max_line == 0 then return end
 
   for _, n in ipairs(state.notes) do
-    if n.rel == rel then
+    if n.rel == rel and not n.hidden then
       local line_idx = math.max(0, math.min((n.l1 or 1) - 1, max_line - 1))
-      local icon = n.status == "sent" and "✓ sent" or "💬 steer"
-      local hl = n.status == "sent" and "PairFollowSteerSent" or "PairFollowSteerQueued"
+      local icon, hl
+      if n.status == "applying" then
+        icon = SPINNER[state.steer_spin_frame] .. " applying"
+        hl = "PairFollowNew"
+      elseif n.status == "applied" then
+        icon = "✓ applied"
+        hl = "PairFollowSteerSent"
+      elseif n.status == "sent" then
+        icon = "✓ sent"
+        hl = "PairFollowSteerSent"
+      elseif n.status == "failed" then
+        icon = "✕ failed"
+        hl = "PairFollowStatDel"
+      else
+        icon = "💬 steer"
+        hl = "PairFollowSteerQueued"
+      end
       local preview = truncate_chars(n.text:gsub("\n", " "), 56)
       vim.api.nvim_buf_set_extmark(buf, ns_steer, line_idx, 0, {
         virt_text = { { string.format("   %s: %s", icon, preview), hl } },
@@ -780,19 +1034,276 @@ end
 
 local refresh_panel -- forward declaration
 
+local function ts_symbol_context(buf)
+  local ok, node = pcall(vim.treesitter.get_node, { bufnr = buf })
+  if not ok or not node then return nil end
+  local SYM_TYPES = {
+    function_declaration = true,
+    function_definition = true,
+    function_item = true,
+    local_function = true,
+    method_definition = true,
+    method_declaration = true,
+    class_declaration = true,
+    class_definition = true,
+    interface_declaration = true,
+    struct_item = true,
+    impl_item = true,
+    type_declaration = true,
+    arrow_function = true,
+    function_expression = true,
+  }
+  local chain = {}
+  local cur = node
+  local depth = 0
+  while cur and depth < 32 do
+    depth = depth + 1
+    local t = cur:type()
+    if SYM_TYPES[t] then
+      local name_node = cur:field("name")[1]
+      if not name_node and (t == "arrow_function" or t == "function_expression") then
+        local p = cur:parent()
+        if p and (p:type() == "variable_declarator" or p:type() == "pair" or p:type() == "assignment_expression") then
+          name_node = p:field("name")[1] or p:field("key")[1] or p:field("left")[1]
+        end
+      end
+      if name_node then
+        local ok_txt, txt = pcall(vim.treesitter.get_node_text, name_node, buf)
+        if ok_txt and txt and txt ~= "" then
+          txt = trim(txt:gsub("\n.*", ""))
+          if txt ~= "" and #chain < 2 then
+            table.insert(chain, 1, txt)
+          end
+        end
+      end
+    end
+    cur = cur:parent()
+  end
+  if #chain == 0 then return nil end
+  return table.concat(chain, " › ")
+end
+
+local function update_code_winbar(win)
+  win = win or vim.api.nvim_get_current_win()
+  if not vim.api.nvim_win_is_valid(win) then return end
+  local cfg = vim.api.nvim_win_get_config(win)
+  if cfg and cfg.relative and cfg.relative ~= "" then return end
+  if active_diffview and active_diffview() ~= nil then return end
+  local buf = vim.api.nvim_win_get_buf(win)
+  if vim.bo[buf].buftype ~= "" or is_tree_sidebar_buf(buf) then return end
+
+  if not state.active then
+    if state.winbar_wins and state.winbar_wins[win] then
+      vim.wo[win].winbar = ""
+      state.winbar_wins[win] = nil
+    end
+    return
+  end
+
+  local name = vim.api.nvim_buf_get_name(buf)
+  if name == "" then return end
+  local root = current_root()
+  local repo = vim.fn.fnamemodify(root, ":t")
+  local rel = to_rel(name, root) or vim.fn.fnamemodify(name, ":t")
+  local dir = vim.fn.fnamemodify(rel, ":h")
+  local base = vim.fn.fnamemodify(rel, ":t")
+  local esc = function(s) return (s or ""):gsub("%%", "%%%%") end
+
+  local crumb = "%#PairDiffWinbarDim#  " .. esc(repo) .. " › "
+  if dir and dir ~= "" and dir ~= "." then
+    crumb = crumb .. esc(dir:gsub("/", " › ")) .. " › "
+  end
+  crumb = crumb .. "%#PairDiffWinbarFile#" .. esc(base)
+
+  local sym = ts_symbol_context(buf)
+  if sym then
+    crumb = crumb .. "%#PairDiffWinbarDim#  ›  %#PairDiffWinbarRev#" .. esc(sym)
+  end
+  crumb = crumb .. "%#PairDiffWinbar#%="
+
+  state.winbar_wins = state.winbar_wins or {}
+  state.winbar_wins[win] = true
+  vim.wo[win].winbar = crumb
+end
+
+local function clear_code_winbars()
+  if not state.winbar_wins then return end
+  for win, _ in pairs(state.winbar_wins) do
+    if vim.api.nvim_win_is_valid(win) then
+      local buf = vim.api.nvim_win_get_buf(win)
+      if vim.bo[buf].buftype == "" and not is_tree_sidebar_buf(buf) then
+        pcall(function() vim.wo[win].winbar = "" end)
+      end
+    end
+  end
+  state.winbar_wins = {}
+end
+
+local function find_nerdtree_win()
+  local nt_name = vim.t.NERDTreeBufName
+  if nt_name and nt_name ~= "" then
+    local w = vim.fn.bufwinid(nt_name)
+    if w and w ~= -1 and vim.api.nvim_win_is_valid(w) then return w end
+  end
+  for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    local b = vim.api.nvim_win_get_buf(w)
+    if vim.bo[b].filetype == "nerdtree" or vim.api.nvim_buf_get_name(b):find("NERD_tree_", 1, true) ~= nil then
+      return w
+    end
+  end
+  return nil
+end
+
+local function refresh_nerdtree_silent(force)
+  local nt_win = find_nerdtree_win()
+  if not nt_win then
+    state.nt_refresh_pending = false
+    return false
+  end
+  if not force then
+    local mode = vim.api.nvim_get_mode().mode or "n"
+    local cur_cfg = vim.api.nvim_win_get_config(0)
+    if mode:sub(1, 1) ~= "n" or (cur_cfg and cur_cfg.relative and cur_cfg.relative ~= "") then
+      state.nt_refresh_pending = true
+      return false
+    end
+    if (uv.now() - (state.nt_last_refresh_ms or 0)) < 300 then
+      return false
+    end
+  end
+  local ok = pcall(vim.api.nvim_win_call, nt_win, function()
+    if vim.fn.exists("b:NERDTree") == 1 then
+      local view = vim.fn.winsaveview()
+      vim.cmd("silent! call b:NERDTree.root.refresh()")
+      vim.cmd("silent! call b:NERDTree.render()")
+      pcall(vim.fn.winrestview, view)
+    end
+  end)
+  if ok then
+    state.nt_last_refresh_ms = uv.now()
+    state.nt_refresh_pending = false
+  end
+  return ok
+end
+
+local function schedule_nerdtree_refresh(delay_ms)
+  if not find_nerdtree_win() then return end
+  if not state.nt_debounce then
+    state.nt_debounce = uv.new_timer()
+  end
+  state.nt_debounce:stop()
+  state.nt_debounce:start(delay_ms or 350, 0, vim.schedule_wrap(function()
+    refresh_nerdtree_silent(false)
+  end))
+end
+
+local function stop_nerdtree_watcher()
+  for _, h in ipairs({ state.nt_watcher, state.nt_debounce }) do
+    if h then
+      pcall(function()
+        h:stop()
+        h:close()
+      end)
+    end
+  end
+  state.nt_watcher = nil
+  state.nt_watcher_root = nil
+  state.nt_debounce = nil
+end
+
+local function ensure_nerdtree_watcher()
+  local nt_win = find_nerdtree_win()
+  if not nt_win then
+    stop_nerdtree_watcher()
+    return
+  end
+  local nt_root = nil
+  pcall(vim.api.nvim_win_call, nt_win, function()
+    if vim.fn.exists("b:NERDTree") == 1 then
+      nt_root = vim.fn.eval("b:NERDTree.root.path.str()")
+    end
+  end)
+  if not nt_root or nt_root == "" or vim.fn.isdirectory(nt_root) ~= 1 then return end
+  if state.nt_watcher and state.nt_watcher_root == nt_root then return end
+
+  stop_nerdtree_watcher()
+  local w = uv.new_fs_event()
+  if not w then return end
+  local ok = pcall(w.start, w, nt_root, { recursive = true }, function(err, fname)
+    if err or not fname then return end
+    local rel = tostring(fname):gsub("\\", "/"):gsub("^/+", "")
+    if ignored(rel) then return end
+    vim.schedule(function()
+      schedule_nerdtree_refresh(350)
+    end)
+  end)
+  if ok then
+    state.nt_watcher = w
+    state.nt_watcher_root = nt_root
+  else
+    pcall(function() w:close() end)
+  end
+end
+
+local function reveal_in_nerdtree(code_win)
+  if vim.fn.exists(":NERDTreeFind") ~= 2 then return end
+  local nt_win = find_nerdtree_win()
+  if not nt_win then return end
+  -- Refresh root first so brand-new files/folders created by an agent exist in NERDTree before revealing
+  refresh_nerdtree_silent(true)
+  state.self_nav_until = uv.now() + 500
+  pcall(vim.cmd, "silent! NERDTreeFind")
+  if code_win and vim.api.nvim_win_is_valid(code_win) then
+    pcall(vim.api.nvim_set_current_win, code_win)
+  end
+end
+
+local function stat_sig(st)
+  if not st or not st.mtime then return nil end
+  return string.format("%d:%d:%d", st.mtime.sec or 0, st.mtime.nsec or 0, st.size or 0)
+end
+
+local function maybe_start_new_pass()
+  if not state.active or not state.root then return end
+  local now_sec = os.time()
+  local cur_head = git_head_sha(state.root)
+  local head_changed = (state.pass_head_sha ~= nil and cur_head ~= nil and cur_head ~= state.pass_head_sha)
+  local idle_elapsed = (state.last_agent_write_at ~= nil and (now_sec - state.last_agent_write_at) >= PASS_IDLE_SEC)
+
+  if #state.batch > 0 and (head_changed or idle_elapsed) then
+    state.pass_num = (state.pass_num or 1) + 1
+    state.batch = {}
+    state.batch_idx = {}
+    state.last_rel = nil
+    state.queued_jump = nil
+    clear_harpoon_for_repo(state.root)
+    local reason = head_changed and "new commit" or "new run"
+    notify(string.format("● Pass #%d (%s) — cleared previous Harpoon slots", state.pass_num, reason))
+  end
+  state.pass_head_sha = cur_head or state.pass_head_sha
+  state.last_agent_write_at = now_sec
+end
+
 local function follow_file(rel, should_jump)
   if not state.active or not state.root then return end
+  if is_git_ignored(state.root, rel) then return end
   local abs = state.root .. "/" .. rel
   local stat = uv.fs_stat(abs)
   if not stat or stat.type ~= "file" then return end
   if is_binary_file(abs) then return end
 
-  local git_ranges, is_new, added, removed = git_file_stats(state.root, rel)
-  local slot, entry = upsert_batch(rel, {
+  state.file_mtimes[rel] = stat_sig(stat)
+
+  -- Only run synchronous git diff stats for the file we are jumping to (keeps big bursts instant)
+  local git_ranges, is_new, added, removed = nil, nil, nil, nil
+  if should_jump then
+    git_ranges, is_new, added, removed = git_file_stats(state.root, rel)
+  end
+  local slot, entry = upsert_batch(rel, should_jump and {
     added = added,
     removed = removed,
     is_new = is_new,
-  })
+  } or nil)
 
   if not should_jump then
     refresh_hud_idle()
@@ -802,20 +1313,46 @@ local function follow_file(rel, should_jump)
 
   if state.paused then
     state.queued_jump = rel
-    refresh_hud_idle("queued " .. vim.fn.fnamemodify(rel, ":t"))
+    refresh_hud_idle("paused")
+    if refresh_panel then refresh_panel() end
+    return
+  end
+
+  -- Respect a brief grace period if user manually flipped buffers (e.g. <Space>1-9 in Harpoon)
+  if uv.now() < (state.user_nav_until or 0) then
+    state.queued_jump = rel
+    refresh_hud_idle()
     if refresh_panel then refresh_panel() end
     return
   end
 
   local busy, reason = user_is_busy()
   if busy then
+    if reason == "diffview" then
+      local dv = active_diffview and active_diffview() or nil
+      if dv and dv.update_files then pcall(dv.update_files, dv) end
+      refresh_hud_idle("Diffview updated")
+      if refresh_panel then refresh_panel() end
+      return
+    end
     state.queued_jump = rel
     local msg = reason == "modified"
       and ("unsaved edits · queued " .. vim.fn.fnamemodify(rel, ":t"))
-      or ("queued " .. vim.fn.fnamemodify(rel, ":t"))
-    render_hud(reason == "modified" and "✎ UNSAVED" or "● LIVE", msg, reason == "modified" and "pause" or "live")
+      or nil
+    if reason == "modified" then
+      render_hud("✎ UNSAVED", msg, "pause")
+    else
+      refresh_hud_idle()
+    end
     if refresh_panel then refresh_panel() end
     return
+  end
+
+  -- Ensure we open in a real code window (never stuck inside NERDTree after `nvim .`)
+  state.self_nav_until = uv.now() + 500
+  local target_win = ensure_code_win()
+  if target_win and vim.api.nvim_win_is_valid(target_win) and target_win ~= vim.api.nvim_get_current_win() then
+    vim.api.nvim_set_current_win(target_win)
   end
 
   -- Snapshot before reload if currently loaded in any buffer
@@ -848,25 +1385,107 @@ local function follow_file(rel, should_jump)
   render_steer_marks_for_buf(0)
   refresh_gitsigns()
 
-  local stat_str = is_new and "NEW" or string.format("+%d/-%d", added, removed)
-  local short_name = vim.fn.fnamemodify(rel, ":t")
-  render_hud("● LIVE", string.format("[%d] %s (%s)", slot, short_name, stat_str), "live")
+  local code_win = vim.api.nvim_get_current_win()
+  update_code_winbar(code_win)
+  reveal_in_nerdtree(code_win)
+
+  refresh_hud_idle()
   if refresh_panel then refresh_panel() end
+end
+
+local poll_git_changes -- forward declaration
+
+local function flush_files(files)
+  if #files == 0 or not state.active or not state.root then return end
+  -- Filter to real existing non-binary, non-gitignored files FIRST so junk/dirs never trigger
+  -- a new pass or steal `should_jump` from actual code edits.
+  local valid = {}
+  local saw_dir = false
+  for _, rel in ipairs(files) do
+    local abs = state.root .. "/" .. rel
+    local st = uv.fs_stat(abs)
+    if st and st.type == "file" and not is_git_ignored(state.root, rel) and not is_binary_file(abs) then
+      table.insert(valid, rel)
+    elseif st and st.type == "directory" and not ignored(rel) then
+      saw_dir = true
+    end
+  end
+  if #valid > 0 then
+    maybe_start_new_pass()
+    for i, rel in ipairs(valid) do
+      follow_file(rel, i == #valid)
+    end
+  end
+  if saw_dir and poll_git_changes then
+    poll_git_changes(false)
+  end
+  if #valid > 0 or saw_dir then
+    schedule_nerdtree_refresh(300)
+  end
 end
 
 local function flush_pending_queue()
   local queue = state.pending_queue
   state.pending_queue = {}
   state.pending_set = {}
-  if #queue == 0 or not state.active then return end
-  -- Record every touched file so multi-file bursts are never dropped; only jump to latest.
-  for i, rel in ipairs(queue) do
-    follow_file(rel, i == #queue)
-  end
+  state.pending_since = nil
+  flush_files(queue)
+end
+
+-- Async safety-net sweep: catches macOS FSEvents directory-coalesced writes & atomic renames
+poll_git_changes = function(seed_only)
+  if not state.active or not state.root or state.poll_in_flight then return end
+  state.poll_in_flight = true
+  local root = state.root
+  vim.system({ "git", "--no-optional-locks", "-C", root, "status", "--porcelain", "-uall" }, { text = true }, function(res)
+    vim.schedule(function()
+      state.poll_in_flight = false
+      if not state.active or state.root ~= root or res.code ~= 0 then return end
+      local changed = {}
+      for _, line in ipairs(vim.split(res.stdout or "", "\n", { plain = true })) do
+        if #line >= 4 then
+          local path = line:sub(4)
+          -- Handle renames: "old -> new"
+          local renamed = path:match(" %-> (.+)$")
+          if renamed then path = renamed end
+          if path:sub(1, 1) == '"' and path:sub(-1) == '"' then
+            path = path:sub(2, -2):gsub('\\"', '"'):gsub("\\\\", "\\")
+          end
+          local rel = path:gsub("\\", "/")
+          if not ignored(rel) then
+            local abs = root .. "/" .. rel
+            local st = uv.fs_stat(abs)
+            if st and st.type == "file" then
+              local sig = stat_sig(st)
+              local prev_sig = state.file_mtimes[rel]
+              if seed_only then
+                state.file_mtimes[rel] = sig
+              elseif sig ~= prev_sig then
+                local self_ts = state.last_self_write[rel]
+                if self_ts and (uv.now() - self_ts) < 900 then
+                  state.file_mtimes[rel] = sig
+                else
+                  state.file_mtimes[rel] = sig
+                  table.insert(changed, { rel = rel, mtime = (st.mtime.sec or 0) * 1e9 + (st.mtime.nsec or 0) })
+                end
+              end
+            end
+          end
+        end
+      end
+      if #changed > 0 then
+        -- Sort oldest -> newest so we record every file and jump to the most recently written one
+        table.sort(changed, function(a, b) return a.mtime < b.mtime end)
+        local rels = {}
+        for _, c in ipairs(changed) do table.insert(rels, c.rel) end
+        flush_files(rels)
+      end
+    end)
+  end)
 end
 
 local function stop_watcher()
-  for _, h in ipairs({ state.debounce, state.watcher }) do
+  for _, h in ipairs({ state.debounce, state.watcher, state.poll_timer }) do
     if h then
       pcall(function()
         h:stop()
@@ -874,9 +1493,11 @@ local function stop_watcher()
       end)
     end
   end
-  state.debounce, state.watcher = nil, nil
+  state.debounce, state.watcher, state.poll_timer = nil, nil, nil
+  state.poll_in_flight = false
   state.pending_queue = {}
   state.pending_set = {}
+  state.pending_since = nil
 end
 
 function M.start(root)
@@ -888,6 +1509,17 @@ function M.start(root)
   state.active = true
   state.paused = false
   state.queued_jump = nil
+  state.file_mtimes = {}
+  state.ignore_cache = {}
+  state.batch = {}
+  state.batch_idx = {}
+  state.last_rel = nil
+  state.pass_num = 1
+  state.pass_head_sha = git_head_sha(state.root)
+  state.last_agent_write_at = nil
+  state.user_nav_until = 0
+  state.self_nav_until = 0
+  clear_harpoon_for_repo(state.root)
   vim.opt.autoread = true
 
   load_notes_for_root(state.root)
@@ -901,11 +1533,11 @@ function M.start(root)
     if cur_rel and txt then state.snapshots[cur_rel] = txt end
   end
 
-  local fs_ev, timer = uv.new_fs_event(), uv.new_timer()
-  state.watcher, state.debounce = fs_ev, timer
+  local fs_ev, timer, poll = uv.new_fs_event(), uv.new_timer(), uv.new_timer()
+  state.watcher, state.debounce, state.poll_timer = fs_ev, timer, poll
   local ok = pcall(fs_ev.start, fs_ev, state.root, { recursive = true }, function(err, fname)
     if err or not fname or not state.active then return end
-    local rel = tostring(fname):gsub("\\", "/")
+    local rel = tostring(fname):gsub("\\", "/"):gsub("^/+", "")
     if ignored(rel) then return end
     local self_ts = state.last_self_write[rel]
     if self_ts and (uv.now() - self_ts) < 700 then return end
@@ -922,8 +1554,14 @@ function M.start(root)
       end
       table.insert(state.pending_queue, rel)
     end
-    timer:stop()
-    timer:start(DEBOUNCE_MS, 0, vim.schedule_wrap(flush_pending_queue))
+    local now = uv.now()
+    if not state.pending_since then
+      state.pending_since = now
+      timer:start(DEBOUNCE_MS, 0, vim.schedule_wrap(flush_pending_queue))
+    elseif (now - state.pending_since) < MAX_BURST_WAIT_MS then
+      timer:stop()
+      timer:start(DEBOUNCE_MS, 0, vim.schedule_wrap(flush_pending_queue))
+    end
   end)
 
   if not ok then
@@ -933,9 +1571,16 @@ function M.start(root)
     return
   end
 
+  -- Seed current dirty mtimes and start lightweight async poll fallback for FSEvents coalesced bursts
+  poll_git_changes(true)
+  poll:start(POLL_MS, POLL_MS, vim.schedule_wrap(function()
+    poll_git_changes(false)
+  end))
+
   local repo = vim.fn.fnamemodify(state.root, ":t")
+  update_code_winbar(vim.api.nvim_get_current_win())
   refresh_hud_idle("watching")
-  notify(string.format("● PairFollow ON — %s  (<Space>pt hub · <Space>ps steer · <Space>pe explain)", repo))
+  notify(string.format("● PairFollow ON — %s  (<Space>pt hub · pa ask · pe explain · ps steer)", repo))
 end
 
 function M.stop()
@@ -943,6 +1588,7 @@ function M.stop()
   state.paused = false
   stop_watcher()
   clear_all_flashes()
+  clear_code_winbars()
   if state.prev_autochdir ~= nil then
     vim.o.autochdir = state.prev_autochdir
     state.prev_autochdir = nil
@@ -981,11 +1627,13 @@ function M.clear()
   state.batch = {}
   state.batch_idx = {}
   state.snapshots = {}
+  state.ignore_cache = {}
+  state.last_rel = nil
+  state.last_agent_write_at = nil
   state.queued_jump = nil
   state.notes = {}
   persist_notes()
-  local mark = harpoon_mark()
-  if mark then pcall(mark.clear_all) end
+  clear_harpoon_for_repo(current_root())
   clear_all_flashes()
   render_steer_marks_all()
   if state.active then refresh_hud_idle("batch cleared") end
@@ -1028,7 +1676,7 @@ end
 
 -- ── Async Line Steering (Floating Prompt + Queue + Inline Pin + Tmux/Clip) ───
 
-local function active_diffview()
+active_diffview = function()
   local ok, lib = pcall(require, "diffview.lib")
   if not ok or not lib or not lib.get_current_view then return nil end
   local okv, view = pcall(lib.get_current_view)
@@ -1102,9 +1750,488 @@ local function capture_target_range(is_visual)
   }
 end
 
+local function settings_path()
+  local base = vim.fn.stdpath("state") .. "/pair_follow"
+  vim.fn.mkdir(base, "p")
+  return base .. "/settings.json"
+end
+
+local function load_settings()
+  local path = settings_path()
+  if vim.fn.filereadable(path) ~= 1 then return end
+  local ok, lines = pcall(vim.fn.readfile, path)
+  if not ok or #lines == 0 then return end
+  local dok, obj = pcall(vim.json.decode, table.concat(lines, "\n"))
+  if dok and type(obj) == "table" then
+    if type(obj.cli) == "string" and obj.cli ~= "" then state.cli = obj.cli end
+    if type(obj.model) == "string" and obj.model ~= "" then state.model = obj.model end
+  end
+end
+
+local function save_settings()
+  local ok, encoded = pcall(vim.json.encode, { cli = state.cli or "", model = state.model or "" })
+  if ok then
+    pcall(vim.fn.writefile, { encoded }, settings_path())
+  end
+end
+
+load_settings()
+
+local function detect_cli()
+  local pref = vim.g.pair_follow_cli or state.cli
+  local order = pref and { pref, "claude", "agy", "codex" } or { "claude", "agy", "codex" }
+  for _, bin in ipairs(order) do
+    if bin and bin ~= "" and vim.fn.executable(bin) == 1 then return bin end
+  end
+  return nil
+end
+
+local function active_model()
+  local m = vim.g.pair_follow_model
+  if type(m) == "string" and trim(m) ~= "" then return trim(m) end
+  if type(state.model) == "string" and trim(state.model) ~= "" then return trim(state.model) end
+  return nil
+end
+
+local function active_cli_label()
+  local cli = detect_cli()
+  if not cli then return "no cli" end
+  local base_cli = vim.fn.fnamemodify(cli, ":t")
+  local m = active_model()
+  return m and (base_cli .. " · " .. m) or base_cli
+end
+
+local function prompt_custom_model(cli, on_selected)
+  local width = float_dims(62, 1, 40, 1)
+  local cbuf = vim.api.nvim_create_buf(false, true)
+  vim.bo[cbuf].bufhidden = "wipe"
+  vim.bo[cbuf].buftype = "nofile"
+  if state.cli == cli and state.model then
+    vim.api.nvim_buf_set_lines(cbuf, 0, -1, false, { state.model })
+  end
+
+  local cwin = vim.api.nvim_open_win(cbuf, true, {
+    relative = "editor",
+    row = math.floor((vim.o.lines - 4) / 2),
+    col = math.floor((vim.o.columns - width) / 2),
+    width = width,
+    height = 1,
+    style = "minimal",
+    border = "rounded",
+    title = {
+      { " ⚡ Custom Model ", "PairFollowTealTitle" },
+      { " " .. cli .. " ", "PairFollowTitleLoc" },
+    },
+    title_pos = "left",
+    footer = build_footer({ { "⏎", "set (blank = default)" }, { "Esc", "cancel" } }, width),
+    footer_pos = "center",
+    zindex = 65,
+  })
+  style_float(cwin, "PairFollowBlueBorder", { pad_left = true })
+
+  local closed = false
+  local function close_c()
+    if closed then return end
+    closed = true
+    vim.cmd("stopinsert")
+    if vim.api.nvim_win_is_valid(cwin) then pcall(vim.api.nvim_win_close, cwin, true) end
+  end
+
+  local function submit_c()
+    local lines = vim.api.nvim_buf_is_valid(cbuf) and vim.api.nvim_buf_get_lines(cbuf, 0, -1, false) or {}
+    local val = trim(table.concat(lines, " "))
+    close_c()
+    state.cli = cli
+    state.model = val ~= "" and val or nil
+    save_settings()
+    if refresh_panel then refresh_panel() end
+    notify("⚡ Pair harness set → " .. active_cli_label())
+    if on_selected then on_selected(state.cli, state.model) end
+  end
+
+  local mopts = { buffer = cbuf, silent = true, nowait = true }
+  vim.keymap.set({ "i", "n" }, "<CR>", submit_c, mopts)
+  vim.keymap.set({ "i", "n" }, "<Esc>", close_c, mopts)
+  vim.keymap.set("n", "q", close_c, mopts)
+  vim.cmd("startinsert!")
+end
+
+function M.pick_model(on_selected)
+  local presets = {}
+  if vim.fn.executable("claude") == 1 then
+    table.insert(presets, { cli = "claude", model = nil,      desc = "Claude Code (default)" })
+    table.insert(presets, { cli = "claude", model = "haiku",  desc = "Claude Code · haiku (fastest)" })
+    table.insert(presets, { cli = "claude", model = "sonnet", desc = "Claude Code · sonnet (balanced)" })
+    table.insert(presets, { cli = "claude", model = "opus",   desc = "Claude Code · opus (deepest)" })
+  end
+  if vim.fn.executable("agy") == 1 then
+    table.insert(presets, { cli = "agy",    model = nil,      desc = "Antigravity CLI (default)" })
+  end
+  if vim.fn.executable("codex") == 1 then
+    table.insert(presets, { cli = "codex",  model = nil,       desc = "Codex CLI (default)" })
+    table.insert(presets, { cli = "codex",  model = "gpt-5.4", desc = "Codex CLI · gpt-5.4" })
+    table.insert(presets, { cli = "codex",  model = "o4-mini", desc = "Codex CLI · o4-mini (fast)" })
+  end
+  if #presets == 0 then
+    notify("No supported AI CLIs found on PATH (claude, agy, codex)", vim.log.levels.WARN)
+    return
+  end
+
+  local cur_cli = detect_cli()
+  local cur_model = active_model()
+
+  local pbuf = vim.api.nvim_create_buf(false, true)
+  vim.bo[pbuf].bufhidden = "wipe"
+  vim.bo[pbuf].buftype = "nofile"
+
+  local plines = { "" }
+  local phls = {}
+  local row_to_preset = {}
+  local initial_row = 2
+
+  for idx, p in ipairs(presets) do
+    local is_cur = (p.cli == cur_cli and p.model == cur_model)
+    local num = idx <= 9 and string.format("[%d]", idx) or "   "
+    local dot = is_cur and "●" or " "
+    local tag = p.model and (p.cli .. " · " .. p.model) or p.cli
+    local pad = string.rep(" ", math.max(2, 20 - vim.fn.strdisplaywidth(tag)))
+    local line = string.format("  %s %s  %s%s%s", num, dot, tag, pad, p.desc)
+    table.insert(plines, line)
+    local lidx = #plines - 1
+    row_to_preset[#plines] = p
+    if is_cur then initial_row = #plines end
+    table.insert(phls, { lidx, 2, 2 + #num, "PairFollowSlot" })
+    local dot_col = 2 + #num + 1
+    if is_cur then
+      table.insert(phls, { lidx, dot_col, dot_col + #dot, "PairFollowStatAdd" })
+    end
+    local tag_col = dot_col + #dot + 2
+    table.insert(phls, { lidx, tag_col, tag_col + #tag, is_cur and "PairFollowRepo" or "PairFollowKeyAccent" })
+    table.insert(phls, { lidx, tag_col + #tag, #line, "PairFollowDim" })
+  end
+  table.insert(plines, "")
+
+  vim.api.nvim_buf_set_lines(pbuf, 0, -1, false, plines)
+  vim.bo[pbuf].modifiable = false
+  for _, h in ipairs(phls) do
+    pcall(vim.api.nvim_buf_set_extmark, pbuf, ns_ui, h[1], h[2], { end_col = h[3], hl_group = h[4] })
+  end
+
+  local pw, ph = float_dims(72, #plines, 50, 6)
+  local pwin = vim.api.nvim_open_win(pbuf, true, {
+    relative = "editor",
+    row = math.floor((vim.o.lines - ph) / 2),
+    col = math.floor((vim.o.columns - pw) / 2),
+    width = pw,
+    height = ph,
+    style = "minimal",
+    border = "rounded",
+    title = {
+      { " ⚡ Harness & Model ", "PairFollowTealTitle" },
+      { " " .. active_cli_label() .. " ", "PairFollowTitleLoc" },
+    },
+    title_pos = "left",
+    footer = build_footer({ { "⏎", "select" }, { "1-9", "pick" }, { "c", "custom model" }, { "q", "cancel" } }, pw),
+    footer_pos = "center",
+    zindex = 62,
+  })
+  style_float(pwin, "PairFollowFloatBorder")
+  vim.wo[pwin].cursorline = true
+  pcall(vim.api.nvim_win_set_cursor, pwin, { initial_row, 0 })
+
+  local function close_picker()
+    if vim.api.nvim_win_is_valid(pwin) then pcall(vim.api.nvim_win_close, pwin, true) end
+  end
+
+  local function apply_choice(choice)
+    close_picker()
+    if not choice then return end
+    state.cli = choice.cli
+    state.model = choice.model
+    save_settings()
+    if refresh_panel then refresh_panel() end
+    notify("⚡ Pair harness set → " .. active_cli_label())
+    if on_selected then on_selected(state.cli, state.model) end
+  end
+
+  local mopts = { buffer = pbuf, silent = true, nowait = true }
+  vim.keymap.set("n", "q", close_picker, mopts)
+  vim.keymap.set("n", "<Esc>", close_picker, mopts)
+  vim.keymap.set("n", "<CR>", function()
+    local l = vim.api.nvim_win_get_cursor(pwin)[1]
+    apply_choice(row_to_preset[l])
+  end, mopts)
+  vim.keymap.set("n", "c", function()
+    local l = vim.api.nvim_win_get_cursor(pwin)[1]
+    local ch = row_to_preset[l] or presets[1]
+    close_picker()
+    prompt_custom_model(ch.cli, on_selected)
+  end, mopts)
+  vim.keymap.set("n", "j", function()
+    local l = vim.api.nvim_win_get_cursor(pwin)[1]
+    pcall(vim.api.nvim_win_set_cursor, pwin, { math.min(#plines - 1, l + 1), 0 })
+  end, mopts)
+  vim.keymap.set("n", "k", function()
+    local l = vim.api.nvim_win_get_cursor(pwin)[1]
+    pcall(vim.api.nvim_win_set_cursor, pwin, { math.max(2, l - 1), 0 })
+  end, mopts)
+  for n = 1, math.min(9, #presets) do
+    vim.keymap.set("n", tostring(n), function() apply_choice(presets[n]) end, mopts)
+  end
+end
+
+local show_sidekick_result_popup -- forward declaration
+
+local function format_numbered_context(source_lines, l1, l2, radius)
+  radius = radius or 35
+  local max_l = #source_lines
+  if max_l == 0 then return {} end
+  local numbered = {}
+  local c1 = math.max(1, l1 - radius)
+  local c2 = math.min(max_l, l2 + radius)
+  -- Include top-of-file imports/declarations when focus is further down the file
+  if c1 > 30 then
+    local top_end = math.min(25, c1 - 1)
+    for ln = 1, top_end do
+      table.insert(numbered, string.format("   %4d | %s", ln, source_lines[ln] or ""))
+    end
+    table.insert(numbered, "     ... | ...")
+  end
+  for ln = c1, c2 do
+    local marker = (ln >= l1 and ln <= l2) and ">>" or "  "
+    table.insert(numbered, string.format("%s %4d | %s", marker, ln, source_lines[ln] or ""))
+  end
+  return numbered
+end
+
+local function build_steer_edit_prompt(ctx, instruction)
+  local source_lines = {}
+  local real_buf = ctx.abs and vim.fn.bufnr(ctx.abs) or -1
+  if real_buf ~= -1 and vim.api.nvim_buf_is_loaded(real_buf) then
+    source_lines = vim.api.nvim_buf_get_lines(real_buf, 0, -1, false)
+  elseif ctx.abs and vim.fn.filereadable(ctx.abs) == 1 then
+    local ok, fl = pcall(vim.fn.readfile, ctx.abs)
+    if ok and type(fl) == "table" then source_lines = fl end
+  end
+  local numbered = format_numbered_context(source_lines, ctx.l1, ctx.l2, 35)
+  return table.concat({
+    "Apply the user's live code-steering instruction directly to the file below.",
+    "File path: " .. ctx.abs,
+    string.format("Focus lines: %s:%s", ctx.rel, line_range_label(ctx.l1, ctx.l2)),
+    "",
+    "Instruction: " .. instruction,
+    "",
+    "Context (`>>` marks the target lines):",
+    "```" .. (ctx.ft or ""),
+    table.concat(numbered, "\n"),
+    "```",
+    "",
+    "Rules:",
+    "- Edit ONLY " .. ctx.abs .. " with the minimal change needed to satisfy the instruction.",
+    "- Preserve formatting and surrounding code style.",
+    "- You may use Read/Grep/Glob if you need to check definitions or conventions elsewhere in the repo.",
+    "- Do NOT run shell commands, tests, or edit other files.",
+    "- If the instruction is purely a question rather than an edit request, do NOT edit the file; answer concisely in Markdown instead.",
+    "- Otherwise, reply with a single short sentence summarizing the edit made.",
+  }, "\n")
+end
+
+local function sync_buffer_from_disk(abs, rel, after_lines, before_text, after_text)
+  local inc_ranges = incremental_ranges(before_text, after_text)
+  state.last_self_write[rel] = uv.now()
+  state.snapshots[rel] = after_text
+
+  local real_buf = vim.fn.bufnr(abs)
+  if real_buf ~= -1 and vim.api.nvim_buf_is_loaded(real_buf) and not vim.bo[real_buf].modified then
+    -- Apply via nvim_buf_set_lines so normal Vim `u` cleanly undoes the live steer edit
+    local was_mod = vim.bo[real_buf].modifiable
+    vim.bo[real_buf].modifiable = true
+    pcall(vim.api.nvim_buf_set_lines, real_buf, 0, -1, false, after_lines)
+    vim.bo[real_buf].modifiable = was_mod
+    vim.api.nvim_buf_call(real_buf, function()
+      pcall(vim.cmd, "silent! noautocmd write!")
+    end)
+    if inc_ranges then
+      flash_ranges(real_buf, inc_ranges, false)
+    end
+  end
+
+  refresh_gitsigns()
+  local dv = active_diffview()
+  if dv and dv.update_files then
+    pcall(dv.update_files, dv)
+  end
+  return dv ~= nil and state.review_rev ~= nil
+end
+
+local function check_live_steer_ready(ctx)
+  if not ctx.abs or vim.fn.filereadable(ctx.abs) ~= 1 then
+    notify("Cannot live-edit " .. (ctx.rel or "file") .. " (file not readable on disk)", vim.log.levels.WARN)
+    return "abort"
+  end
+  if state.steer_jobs[ctx.rel] then
+    notify("A live steer is already applying on " .. ctx.rel .. " — wait for it to finish", vim.log.levels.WARN)
+    return "abort"
+  end
+  local real_buf = vim.fn.bufnr(ctx.abs)
+  if real_buf ~= -1 and vim.api.nvim_buf_is_loaded(real_buf) and vim.bo[real_buf].modified then
+    notify("Save unsaved edits in " .. ctx.rel .. " (:w) first before live-steering", vim.log.levels.WARN)
+    return "abort"
+  end
+  local cli = detect_cli()
+  if not cli then
+    notify("No local AI CLI found (claude / agy / codex) — falling back to queue", vim.log.levels.WARN)
+    return "fallback"
+  end
+  return "ok", cli
+end
+
+local function apply_steer_live(ctx, note, cli)
+  cli = cli or detect_cli()
+  if not cli then return false end
+
+  local ok_read, before_lines = pcall(vim.fn.readfile, ctx.abs)
+  local before_text = (ok_read and type(before_lines) == "table")
+    and (table.concat(before_lines, "\n") .. "\n") or ""
+
+  note.status = "applying"
+  persist_notes()
+  render_steer_marks_all()
+  if refresh_panel then refresh_panel() end
+
+  local prompt = build_steer_edit_prompt(ctx, note.text)
+  local root = ctx.root or current_root()
+  local model = active_model()
+  local cli_lbl = active_cli_label()
+  local cmd, opts
+  if cli == "claude" then
+    cmd = {
+      "claude", "-p", "--no-session-persistence",
+      "--permission-mode", "acceptEdits",
+      "--tools", "Edit,Read,Grep,Glob",
+      "--allowedTools", "Edit,Read,Grep,Glob",
+      "--effort", "low",
+    }
+    if model then vim.list_extend(cmd, { "--model", model }) end
+    opts = { stdin = prompt, text = true, cwd = root, timeout = 90000 }
+  elseif cli == "agy" then
+    cmd = {
+      "agy", "-p", "--disable-slash-commands",
+      "--mode", "accept-edits",
+      "--effort", "low",
+      "--output-format", "text",
+      "--print-timeout", "85s",
+    }
+    if model then vim.list_extend(cmd, { "--model", model }) end
+    table.insert(cmd, prompt)
+    opts = { text = true, cwd = root, timeout = 90000 }
+  elseif cli == "codex" then
+    cmd = { "codex", "exec", "--ephemeral", "--sandbox", "workspace-write", "--color", "never", "-C", root }
+    if model then vim.list_extend(cmd, { "--model", model }) end
+    table.insert(cmd, "-")
+    opts = { stdin = prompt, text = true, cwd = root, timeout = 90000 }
+  else
+    cmd = { cli, ctx.abs, tostring(ctx.l1), tostring(ctx.l2) }
+    opts = { stdin = prompt, text = true, cwd = root, timeout = 90000 }
+  end
+
+  local timer = uv.new_timer()
+  local job_entry = { timer = timer, note_id = note.id }
+  state.steer_jobs[ctx.rel] = job_entry
+
+  timer:start(120, 120, vim.schedule_wrap(function()
+    if not state.steer_jobs[ctx.rel] then return end
+    state.steer_spin_frame = (state.steer_spin_frame % #SPINNER) + 1
+    render_steer_marks_all()
+    if state.active then refresh_hud_idle() end
+  end))
+
+  notify(string.format("⠋ Applying steer to %s:%s via %s…", ctx.rel, line_range_label(ctx.l1, ctx.l2), cli_lbl))
+
+  job_entry.job = vim.system(cmd, opts, function(res)
+    vim.schedule(function()
+      if state.steer_jobs[ctx.rel] == job_entry then
+        state.steer_jobs[ctx.rel] = nil
+      end
+      pcall(function()
+        timer:stop()
+        timer:close()
+      end)
+
+      local ok_after, after_lines = pcall(vim.fn.readfile, ctx.abs)
+      local after_text = (ok_after and type(after_lines) == "table")
+        and (table.concat(after_lines, "\n") .. "\n") or ""
+
+      if res.code == 0 and after_text ~= "" and after_text ~= before_text then
+        local in_commit_diffview = sync_buffer_from_disk(ctx.abs, ctx.rel, after_lines, before_text, after_text)
+        note.status = "applied"
+        persist_notes()
+        render_steer_marks_all()
+        if state.active then refresh_hud_idle() end
+        if refresh_panel then refresh_panel() end
+        if in_commit_diffview then
+          notify(string.format("✓ Applied steer to working tree %s:%s (%s) — reopen <Space>pr to see working diff", ctx.rel, line_range_label(ctx.l1, ctx.l2), cli_lbl))
+        else
+          notify(string.format("✓ Applied steer to %s:%s (%s) — press u to undo", ctx.rel, line_range_label(ctx.l1, ctx.l2), cli_lbl))
+        end
+        vim.defer_fn(function()
+          note.hidden = true
+          persist_notes()
+          render_steer_marks_all()
+        end, 4500)
+      elseif res.code == 0 then
+        -- No file edit occurred (e.g. a question or clarification): clear inline mark and show reply cleanly
+        note.status = "answered"
+        note.hidden = true
+        persist_notes()
+        render_steer_marks_all()
+        if state.active then refresh_hud_idle() end
+        if refresh_panel then refresh_panel() end
+        local reply = trim(strip_ansi(res.stdout or ""))
+        if reply == "" then reply = "(No file changes were made.)" end
+        if show_sidekick_result_popup then
+          show_sidekick_result_popup(ctx, cli_lbl, "💬 Steer (no edit)", "**Steer:** " .. note.text, reply)
+        else
+          notify("Steer finished with no file change: " .. truncate_chars(reply:gsub("\n+", " "), 90), vim.log.levels.WARN)
+        end
+      else
+        note.status = "failed"
+        persist_notes()
+        render_steer_marks_all()
+        if state.active then refresh_hud_idle() end
+        if refresh_panel then refresh_panel() end
+        local timed_out = (res.code == 124)
+        local raw_err = trim(strip_ansi((res.stderr or "") .. "\n" .. (res.stdout or "")))
+        local err_msg = timed_out and "timed out after 90s"
+          or (raw_err ~= "" and truncate_chars(raw_err:gsub("\n+", " "), 100) or ("exit " .. tostring(res.code)))
+        notify("Live steer failed (" .. cli_lbl .. "): " .. err_msg, vim.log.levels.ERROR)
+        if not timed_out and #raw_err > 90 and show_sidekick_result_popup then
+          show_sidekick_result_popup(ctx, cli_lbl, "✕ Steer Failed", "**Steer:** " .. note.text, raw_err)
+        end
+        vim.defer_fn(function()
+          note.hidden = true
+          persist_notes()
+          render_steer_marks_all()
+        end, 6000)
+      end
+    end)
+  end)
+
+  return true
+end
+
 local function submit_steer_note(ctx, note_text, queue_only)
   note_text = trim(note_text)
   if note_text == "" then return end
+
+  -- For live steer (<CR>), validate before creating a note so failed preconditions never leave a stuck mark
+  local live_cli = nil
+  if not queue_only then
+    local readiness, cli = check_live_steer_ready(ctx)
+    if readiness == "abort" then return end
+    if readiness == "ok" then live_cli = cli end
+  end
+
   local note = {
     id = tostring(os.time()) .. "-" .. tostring(math.random(1000, 9999)),
     rel = ctx.rel,
@@ -1119,8 +2246,14 @@ local function submit_steer_note(ctx, note_text, queue_only)
   persist_notes()
   render_steer_marks_all()
 
+  -- Default (<CR>): apply the steer live asynchronously via background CLI
+  if not queue_only and live_cli then
+    if apply_steer_live(ctx, note, live_cli) then return end
+  end
+
+  -- Secondary (<C-s>): send to bound tmux pane or queue + copy to clipboard
   local formatted = format_steer_one_line(note)
-  if not queue_only and state.tmux_target then
+  if state.tmux_target then
     local pane = state.tmux_target.pane_id
     send_to_tmux_pane(pane, formatted, function(ok, err)
       if ok then
@@ -1139,11 +2272,7 @@ local function submit_steer_note(ctx, note_text, queue_only)
     vim.fn.setreg("+", formatted)
     refresh_hud_idle()
     if refresh_panel then refresh_panel() end
-    if queue_only then
-      notify("💬 Queued steer note (" .. ctx.rel .. ":" .. line_range_label(ctx.l1, ctx.l2) .. ")")
-    else
-      notify("💬 Steer queued & copied to clipboard (press <C-t> in steer or t in <Space>pt to bind tmux)")
-    end
+    notify("💬 Queued steer note & copied (" .. ctx.rel .. ":" .. line_range_label(ctx.l1, ctx.l2) .. ")")
   end
 end
 
@@ -1151,9 +2280,9 @@ function M.steer(is_visual, preset_ctx)
   local ctx = preset_ctx or capture_target_range(is_visual)
   if not ctx then return end
 
-  local target_desc = state.tmux_target
-    and ("send → " .. state.tmux_target.pane_id)
-    or "copy + queue"
+  local cli = detect_cli()
+  local apply_desc = cli and ("apply (" .. active_cli_label() .. ")") or "copy + queue"
+  local alt_desc = state.tmux_target and ("tmux " .. state.tmux_target.pane_id) or "queue"
   local width = float_dims(74, 3, 48, 3)
   local ibuf = vim.api.nvim_create_buf(false, true)
   vim.bo[ibuf].bufhidden = "wipe"
@@ -1165,8 +2294,8 @@ function M.steer(is_visual, preset_ctx)
     { " " .. loc .. " ", "PairFollowTitleLoc" },
   }
   local footer = build_footer({
-    { "⏎", target_desc },
-    { "^s", "queue" },
+    { "⏎", apply_desc },
+    { "^s", alt_desc },
     { "^t", "tmux" },
     { "Esc", "cancel" },
   }, width)
@@ -1222,7 +2351,7 @@ end
 function M.flush_steers()
   local pending = {}
   for _, n in ipairs(state.notes) do
-    if n.status ~= "sent" then table.insert(pending, n) end
+    if n.status == "queued" then table.insert(pending, n) end
   end
   if #pending == 0 then
     notify("PairFollow: no pending steer notes")
@@ -1256,15 +2385,6 @@ end
 
 -- ── Async Sidekick Explainer & Ask (Non-blocking Read-Only CLI) ──────────────
 
-local function detect_cli()
-  local pref = vim.g.pair_follow_cli
-  local order = pref and { pref, "claude", "agy", "codex" } or { "claude", "agy", "codex" }
-  for _, bin in ipairs(order) do
-    if vim.fn.executable(bin) == 1 then return bin end
-  end
-  return nil
-end
-
 local function stop_explain_job()
   if state.explain_timer then
     pcall(function()
@@ -1297,16 +2417,7 @@ local function build_explain_prompt(ctx, question)
     if ok and type(file_lines) == "table" then source_lines = file_lines end
   end
 
-  local max_l = #source_lines
-  local numbered = {}
-  if max_l > 0 then
-    local c1 = math.max(1, ctx.l1 - 20)
-    local c2 = math.min(max_l, ctx.l2 + 20)
-    for ln = c1, c2 do
-      local marker = (ln >= ctx.l1 and ln <= ctx.l2) and ">>" or "  "
-      table.insert(numbered, string.format("%s %4d | %s", marker, ln, source_lines[ln] or ""))
-    end
-  end
+  local numbered = format_numbered_context(source_lines, ctx.l1, ctx.l2, 35)
 
   local root = ctx.root or current_root()
   local diff_out
@@ -1337,6 +2448,8 @@ local function build_explain_prompt(ctx, question)
   local parts = {
     "You are an async pair-programming code-review sidekick answering from Neovim while another agent works.",
     "Be concise, direct, and scannable (short bullet points, no fluff, plain Markdown).",
+    "Only use read-only Read/Grep/Glob tools if the answer isn't visible in the snippet/diff (e.g. tracing where a symbol is defined or called). Cite exact file:line paths when referencing definitions.",
+    "Never modify any files.",
     string.format("File: %s (%s), Focus: %s", ctx.rel, ctx.ft ~= "" and ctx.ft or "text", line_range_label(ctx.l1, ctx.l2)),
     "",
     ask,
@@ -1354,7 +2467,9 @@ local function build_explain_prompt(ctx, question)
   return table.concat(parts, "\n")
 end
 
-local function open_explain_popup(ctx, cli, title_prefix)
+local run_sidekick -- forward declaration
+
+local function open_explain_popup(ctx, cli, title_prefix, no_spinner)
   close_explain_win()
   state.explain_ctx = ctx
 
@@ -1365,7 +2480,7 @@ local function open_explain_popup(ctx, cli, title_prefix)
   state.explain_buf = buf
 
   local w, h = float_dims(math.min(82, math.floor(vim.o.columns * 0.65)), math.min(24, math.floor(vim.o.lines * 0.55)), 48, 8)
-  local loc = truncate_chars(ctx.rel .. ":" .. line_range_label(ctx.l1, ctx.l2), math.max(16, w - 24))
+  local loc = truncate_chars(ctx.rel .. ":" .. line_range_label(ctx.l1, ctx.l2), math.max(16, w - 28))
   local title = {
     { " " .. title_prefix .. " ", "PairFollowBlueTitle" },
     { " " .. loc .. " ", "PairFollowTitleLoc" },
@@ -1373,8 +2488,9 @@ local function open_explain_popup(ctx, cli, title_prefix)
   }
   local footer = build_footer({
     { "q", "close" },
-    { "a", "ask follow-up" },
-    { "s", "steer lines" },
+    { "a", "ask" },
+    { "s", "steer" },
+    { "m", "model" },
     { "y", "copy" },
   }, w)
 
@@ -1418,12 +2534,21 @@ local function open_explain_popup(ctx, cli, title_prefix)
     close_explain_win()
     if saved_ctx then M.steer(false, saved_ctx) end
   end, mopts)
+  vim.keymap.set("n", "m", function()
+    local saved_ctx = state.explain_ctx
+    close_explain_win()
+    M.pick_model(function()
+      if saved_ctx then run_sidekick(saved_ctx, nil) end
+    end)
+  end, mopts)
 
   vim.api.nvim_create_autocmd("WinClosed", {
     pattern = tostring(win),
     once = true,
     callback = stop_explain_job,
   })
+
+  if no_spinner then return buf, win end
 
   -- Start live spinner while background CLI runs
   local frame = 1
@@ -1447,31 +2572,72 @@ local function open_explain_popup(ctx, cli, title_prefix)
   end
   tick()
   timer:start(110, 110, vim.schedule_wrap(tick))
+  return buf, win
 end
 
-local function run_sidekick(ctx, question)
+show_sidekick_result_popup = function(ctx, cli_lbl, title_prefix, quote_header, body)
+  local buf, win = open_explain_popup(ctx, cli_lbl, title_prefix, true)
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then return end
+  local out_lines = { "" }
+  if quote_header and trim(quote_header) ~= "" then
+    table.insert(out_lines, "> " .. trim(quote_header))
+    table.insert(out_lines, "")
+  end
+  for _, l in ipairs(vim.split(body or "", "\n", { plain = true })) do
+    table.insert(out_lines, l)
+  end
+  table.insert(out_lines, "")
+  vim.bo[buf].modifiable = true
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, out_lines)
+  vim.bo[buf].modifiable = false
+  if win and vim.api.nvim_win_is_valid(win) then
+    pcall(vim.api.nvim_win_set_cursor, win, { 1, 0 })
+  end
+end
+
+run_sidekick = function(ctx, question)
   local cli = detect_cli()
   if not cli then
     notify("No local AI CLI found (install claude, agy, or codex, or set vim.g.pair_follow_cli)", vim.log.levels.ERROR)
     return
   end
 
+  local root = ctx.root or current_root()
+  local model = active_model()
+  local cli_lbl = active_cli_label()
   local prompt = build_explain_prompt(ctx, question)
-  open_explain_popup(ctx, cli, question and "? Ask" or "✦ Explain")
+  open_explain_popup(ctx, cli_lbl, question and "? Ask" or "✦ Explain")
 
   local cmd, opts
   if cli == "claude" then
-    cmd = { "claude", "-p", "--no-session-persistence", "--tools", "", "--effort", "low" }
-    opts = { stdin = prompt, text = true, cwd = current_root() }
+    cmd = {
+      "claude", "-p", "--no-session-persistence",
+      "--permission-mode", "dontAsk",
+      "--tools", "Read,Grep,Glob",
+      "--allowedTools", "Read,Grep,Glob",
+      "--effort", "low",
+    }
+    if model then vim.list_extend(cmd, { "--model", model }) end
+    opts = { stdin = prompt, text = true, cwd = root, timeout = 90000 }
   elseif cli == "codex" then
-    cmd = { "codex", "exec", "--sandbox", "read-only", "-" }
-    opts = { stdin = prompt, text = true, cwd = current_root() }
+    cmd = { "codex", "exec", "--ephemeral", "--sandbox", "read-only", "--color", "never", "-C", root }
+    if model then vim.list_extend(cmd, { "--model", model }) end
+    table.insert(cmd, "-")
+    opts = { stdin = prompt, text = true, cwd = root, timeout = 90000 }
   elseif cli == "agy" then
-    cmd = { "agy", "-p", "--disable-slash-commands", "--effort", "low", "--output-format", "text", prompt }
-    opts = { text = true, cwd = current_root() }
+    cmd = {
+      "agy", "-p", "--disable-slash-commands",
+      "--mode", "plan",
+      "--effort", "low",
+      "--output-format", "text",
+      "--print-timeout", "85s",
+    }
+    if model then vim.list_extend(cmd, { "--model", model }) end
+    table.insert(cmd, prompt)
+    opts = { text = true, cwd = root, timeout = 90000 }
   else
     cmd = { cli }
-    opts = { stdin = prompt, text = true, cwd = current_root() }
+    opts = { stdin = prompt, text = true, cwd = root, timeout = 90000 }
   end
 
   state.explain_job = vim.system(cmd, opts, function(res)
@@ -1489,7 +2655,8 @@ local function run_sidekick(ctx, question)
       local raw = res.code == 0 and strip_ansi(res.stdout) or strip_ansi((res.stderr or "") .. "\n" .. (res.stdout or ""))
       raw = trim(raw)
       if raw == "" then
-        raw = res.code == 0 and "(empty response)" or ("CLI exited with code " .. tostring(res.code))
+        raw = res.code == 0 and "(empty response)"
+          or (res.code == 124 and "Timed out after 90s" or ("CLI exited with code " .. tostring(res.code)))
       end
 
       local out_lines = { "" }
@@ -1521,26 +2688,28 @@ end
 function M.ask(is_visual, preset_ctx)
   local ctx = preset_ctx or capture_target_range(is_visual)
   if not ctx then return end
-  local width = float_dims(74, 2, 48, 2)
+  local width = float_dims(74, 3, 48, 3)
   local qbuf = vim.api.nvim_create_buf(false, true)
   vim.bo[qbuf].bufhidden = "wipe"
   vim.bo[qbuf].buftype = "nofile"
 
-  local loc = truncate_chars(ctx.rel .. ":" .. line_range_label(ctx.l1, ctx.l2), math.max(16, width - 14))
+  local cli_lbl = active_cli_label()
+  local loc = truncate_chars(ctx.rel .. ":" .. line_range_label(ctx.l1, ctx.l2), math.max(16, width - #cli_lbl - 18))
   local qwin = vim.api.nvim_open_win(qbuf, true, {
     relative = "editor",
-    row = math.floor((vim.o.lines - 5) / 2),
+    row = math.floor((vim.o.lines - 6) / 2),
     col = math.floor((vim.o.columns - width) / 2),
     width = width,
-    height = 2,
+    height = 3,
     style = "minimal",
     border = "rounded",
     title = {
       { " ? Ask ", "PairFollowBlueTitle" },
       { " " .. loc .. " ", "PairFollowTitleLoc" },
+      { " " .. cli_lbl .. " ", "PairFollowCliPill" },
     },
     title_pos = "left",
-    footer = build_footer({ { "⏎", "ask async" }, { "Esc", "cancel" } }, width),
+    footer = build_footer({ { "⏎", "ask (" .. cli_lbl .. ")" }, { "Esc", "cancel" } }, width),
     footer_pos = "center",
     zindex = 60,
   })
@@ -1608,12 +2777,13 @@ local function build_panel_contents(inner_w)
   -- Top padding
   push("")
 
-  -- Status header: left badge + repo, right-aligned tmux status
+  -- Status header: left badge + repo, right-aligned harness/model + tmux status
   local status_badge = not state.active and " ○ OFF " or (state.paused and " ◐ PAUSED " or " ● LIVE ")
   local status_hl = not state.active and "PairFollowOffBadge" or (state.paused and "PairFollowPauseBadge" or "PairFollowLiveBadge")
   local left_part = "  " .. status_badge .. "  " .. repo .. "/"
-  local right_part = state.tmux_target and ("⇄ " .. state.tmux_target.label) or "tmux: unbound"
-  local right_hl = state.tmux_target and "PairFollowNew" or "PairFollowDim"
+  local right_part = "⚡ " .. active_cli_label()
+    .. (state.tmux_target and ("  ⇄ " .. state.tmux_target.pane_id) or "")
+  local right_hl = "PairFollowNew"
   local gap = math.max(2, (inner_w or 76) - vim.fn.strdisplaywidth(left_part) - vim.fn.strdisplaywidth(right_part) - 2)
   local hdr = left_part .. string.rep(" ", gap) .. right_part
   push(hdr, {
@@ -1697,13 +2867,18 @@ local function build_panel_contents(inner_w)
     push(empty_notes, { { 0, #empty_notes, "PairFollowDim" } })
   else
     for i, n in ipairs(state.notes) do
-      local icon = n.status == "sent" and "✓" or "○"
+      local icon = (n.status == "sent" or n.status == "applied") and "✓"
+        or (n.status == "applying" and SPINNER[state.steer_spin_frame]
+          or (n.status == "answered" and "?" or (n.status == "failed" and "✕" or "○")))
+      local icon_hl = (n.status == "sent" or n.status == "applied") and "PairFollowSteerSent"
+        or (n.status == "applying" and "PairFollowNew"
+          or (n.status == "answered" and "PairFollowKeyAccent" or (n.status == "failed" and "PairFollowStatDel" or "PairFollowSteerQueued")))
       local loc = string.format("%s:%s", n.rel, line_range_label(n.l1, n.l2))
       local msg = truncate_chars(n.text:gsub("\n", " "), 40)
       local prefix = string.format("    %s %s  ", icon, loc)
       local full = prefix .. msg
       push(full, {
-        { 4, 4 + #icon, n.status == "sent" and "PairFollowSteerSent" or "PairFollowSteerQueued" },
+        { 4, 4 + #icon, icon_hl },
         { 4 + #icon + 1, #prefix, "PairFollowSlot" },
       }, { kind = "note", note = n, note_idx = i })
     end
@@ -1712,30 +2887,25 @@ local function build_panel_contents(inner_w)
   push("")
   push(divider, { { 0, #divider, "PairFollowDivider" } })
 
-  -- Highlighted 5-key reference strip
-  local k1, l1 = "<Space>pp", " live  "
-  local k2, l2 = "<Space>pt", " hub  "
-  local k3, l3 = "<Space>pr", " review  "
-  local k4, l4 = "<Space>ps", " steer  "
-  local k5, l5 = "<Space>pe", " explain"
-  local hint = "  " .. k1 .. l1 .. k2 .. l2 .. k3 .. l3 .. k4 .. l4 .. k5 .. l5
-  local c1 = 2
-  local c2 = c1 + #k1 + #l1
-  local c3 = c2 + #k2 + #l2
-  local c4 = c3 + #k3 + #l3
-  local c5 = c4 + #k4 + #l4
-  push(hint, {
-    { c1, c1 + #k1, "PairFollowKeyAccent" },
-    { c1 + #k1, c2, "PairFollowDim" },
-    { c2, c2 + #k2, "PairFollowKeyAccent" },
-    { c2 + #k2, c3, "PairFollowDim" },
-    { c3, c3 + #k3, "PairFollowKeyAccent" },
-    { c3 + #k3, c4, "PairFollowDim" },
-    { c4, c4 + #k4, "PairFollowKeyAccent" },
-    { c4 + #k4, c5, "PairFollowDim" },
-    { c5, c5 + #k5, "PairFollowKeyAccent" },
-    { c5 + #k5, #hint, "PairFollowDim" },
-  })
+  -- Highlighted 6-key reference strip (compact so it never clips)
+  local strip_parts = {
+    { "<Space>pp", " live  " },
+    { "pt", " hub  " },
+    { "pr", " review  " },
+    { "pa", " ask  " },
+    { "pe", " explain  " },
+    { "ps", " steer" },
+  }
+  local hint = "  "
+  local hint_hls = {}
+  local col = 2
+  for _, p in ipairs(strip_parts) do
+    hint = hint .. p[1] .. p[2]
+    table.insert(hint_hls, { col, col + #p[1], "PairFollowKeyAccent" })
+    table.insert(hint_hls, { col + #p[1], col + #p[1] + #p[2], "PairFollowDim" })
+    col = col + #p[1] + #p[2]
+  end
+  push(hint, hint_hls)
 
   -- Bottom padding
   push("")
@@ -1747,7 +2917,7 @@ local function panel_footer(w)
   return build_footer({
     { "⏎", "open" },
     { "r", "review" },
-    { "d", "diff" },
+    { "m", "model" },
     { "p", "pause" },
     { "t", "tmux" },
     { "s", "send" },
@@ -1911,6 +3081,10 @@ function M.tree()
     close_panel()
     M.review()
   end, mopts)
+  vim.keymap.set("n", "m", function()
+    close_panel()
+    M.pick_model(function() M.tree() end)
+  end, mopts)
   vim.keymap.set("n", "f", function() M.toggle() end, mopts)
   vim.keymap.set("n", "s", function() M.flush_steers() end, mopts)
   vim.keymap.set("n", "y", function()
@@ -1984,12 +3158,103 @@ local function setup_diffview()
   diffview.setup({
     enhanced_diff_hl = true,
     use_icons = has_devicons,
+    show_help_hints = false,
     view = {
-      default = { layout = "diff2_horizontal" },
+      default = {
+        layout = "diff2_horizontal",
+        disable_diagnostics = true,
+        winbar_info = false,
+      },
+      file_history = {
+        layout = "diff2_horizontal",
+        disable_diagnostics = true,
+        winbar_info = false,
+      },
     },
     file_panel = {
       listing_style = "tree",
-      win_config = { position = "left", width = 32 },
+      win_config = {
+        position = "left",
+        width = 30,
+        win_opts = {
+          fillchars = "eob: ",
+          statusline = " ",
+          winbar = "%#PairDiffWinbarFile#  Files%#PairDiffWinbar#%=%#PairDiffWinbarDim#q close ",
+        },
+      },
+    },
+    hooks = {
+      diff_buf_win_enter = function(bufnr, winid, ctx)
+        if not vim.api.nvim_win_is_valid(winid) then return end
+        local view = active_diffview()
+        local entry = view and view.cur_entry
+        local status = entry and entry.status or ""
+        local is_new_file = (status == "A" or status == "?")
+        local rel = (entry and entry.path) or vim.fn.fnamemodify(vim.api.nvim_buf_get_name(bufnr), ":t")
+        local bname = vim.api.nvim_buf_get_name(bufnr)
+        local is_null = bname:find("diffview://null", 1, true) ~= nil
+        local is_left = ctx and ctx.symbol == "a"
+
+        -- Subtle diagonal hatch for modified filler gaps; blank space on empty new-file left pane
+        vim.wo[winid].fillchars = is_new_file and "diff: ,eob: " or "diff:╱,eob: "
+        vim.wo[winid].number = not is_null
+        vim.wo[winid].relativenumber = false
+        vim.wo[winid].signcolumn = "no"
+        vim.wo[winid].foldcolumn = "0"
+
+        -- Brand-new (A/?) files: disable diff mode on the pane so there is zero green haze
+        -- AND 100% untouched Treesitter syntax colors (DiffAdd:Normal overrides fg with white!).
+        -- Modified (M) files: left pane = soft rose/red, right pane = soft green.
+        if is_new_file then
+          vim.wo[winid].diff = false
+          vim.wo[winid].winhl = "CursorLine:PairFollowCursorLine"
+        else
+          vim.wo[winid].diff = true
+          local line_hl = is_left and "PairDiffDelLine" or "PairDiffAddLine"
+          local text_hl = is_left and "PairDiffDelText" or "PairDiffAddText"
+          vim.wo[winid].winhl = table.concat({
+            "DiffAdd:" .. line_hl,
+            "DiffChange:" .. line_hl,
+            "DiffDelete:PairDiffFiller",
+            "DiffText:" .. text_hl,
+            "CursorLine:PairFollowCursorLine",
+          }, ",")
+        end
+
+        -- Clean mockup-style pane header (file path on left, rev label on right)
+        local rev_lbl
+        if is_null then
+          rev_lbl = is_left and "(new file)" or "(deleted)"
+        elseif is_left then
+          rev_lbl = (state.review_rev and state.review_rev:match("^([^%.]+)")) or "HEAD"
+        else
+          rev_lbl = (state.review_rev and "HEAD") or "Working Tree"
+        end
+        local rev_hl = is_null and "PairDiffWinbarNew" or "PairDiffWinbarRev"
+        vim.wo[winid].winbar = string.format(
+          "%%#PairDiffWinbarFile#  %s%%#PairDiffWinbar#%%=%%#%s#%s ",
+          rel:gsub("%%", "%%%%"),
+          rev_hl,
+          rev_lbl:gsub("%%", "%%%%")
+        )
+
+        -- Clean minimal statusline (hides raw diffview:// paths and fits comfortably in split)
+        if is_left then
+          vim.wo[winid].statusline = "%#PairDiffWinbar# "
+        else
+          vim.wo[winid].statusline = table.concat({
+            "%#PairDiffWinbar# ",
+            "%#PairDiffWinbarRev#<Space>pa%#PairDiffWinbarDim# ask ",
+            "%#PairDiffWinbarRev#pe%#PairDiffWinbarDim# explain ",
+            "%#PairDiffWinbarRev#ps%#PairDiffWinbarDim# steer ",
+            "%#PairDiffWinbarRev#pr%#PairDiffWinbarDim# close",
+            "%=",
+            "%#PairDiffWinbar#%l:%c ",
+          })
+        end
+
+        vim.schedule(setup_highlights)
+      end,
     },
     keymaps = {
       file_panel = {
@@ -2105,11 +3370,28 @@ vim.api.nvim_create_autocmd({ "BufEnter", "BufReadPost" }, {
   callback = function(ev)
     render_steer_marks_for_buf(ev.buf)
     if state.active then
-      local rel = to_rel(vim.api.nvim_buf_get_name(ev.buf))
+      local name = vim.api.nvim_buf_get_name(ev.buf)
+      local rel = to_rel(name)
       if rel and not state.snapshots[rel] then
         local txt = buf_text(ev.buf)
         if txt then state.snapshots[rel] = txt end
       end
+      -- If user manually flipped to another code buffer (e.g. <Space>1-9 Harpoon) mid-pass, grant a 5s grace window
+      if #state.batch > 0 and vim.bo[ev.buf].buftype == "" and not is_tree_sidebar_buf(ev.buf) and name ~= "" then
+        if uv.now() > (state.self_nav_until or 0) and rel and rel ~= state.last_rel then
+          state.user_nav_until = uv.now() + 5000
+        end
+      end
+      update_code_winbar(vim.api.nvim_get_current_win())
+    end
+  end,
+})
+
+vim.api.nvim_create_autocmd("CursorMoved", {
+  group = augroup,
+  callback = function()
+    if state.active then
+      update_code_winbar(vim.api.nvim_get_current_win())
     end
   end,
 })
@@ -2133,15 +3415,73 @@ vim.api.nvim_create_autocmd("InsertEnter", {
   end,
 })
 
--- ── User Commands & Keymaps (5 core keys; everything else lives in <Space>pt) ─
+vim.api.nvim_create_autocmd({ "InsertLeave", "WinEnter" }, {
+  group = augroup,
+  callback = function()
+    if state.nt_refresh_pending then
+      vim.schedule(function() refresh_nerdtree_silent(false) end)
+    end
+    if not state.active or state.paused or not state.queued_jump then return end
+    vim.schedule(function()
+      if not state.active or state.paused or not state.queued_jump then return end
+      local busy = user_is_busy()
+      if not busy then
+        local target = state.queued_jump
+        state.queued_jump = nil
+        follow_file(target, true)
+      end
+    end)
+  end,
+})
+
+-- Keep NERDTree live-synced with newly created/deleted files & folders (even when PairFollow is OFF)
+vim.api.nvim_create_autocmd("FileType", {
+  group = augroup,
+  pattern = "nerdtree",
+  callback = function()
+    vim.schedule(ensure_nerdtree_watcher)
+  end,
+})
+
+vim.api.nvim_create_autocmd("FocusGained", {
+  group = augroup,
+  callback = function()
+    if find_nerdtree_win() then
+      ensure_nerdtree_watcher()
+      schedule_nerdtree_refresh(100)
+    end
+  end,
+})
+
+vim.api.nvim_create_autocmd("WinClosed", {
+  group = augroup,
+  callback = function()
+    if state.nt_watcher then
+      vim.schedule(function()
+        if not find_nerdtree_win() then
+          stop_nerdtree_watcher()
+        end
+      end)
+    end
+  end,
+})
+
+vim.api.nvim_create_autocmd("VimLeavePre", {
+  group = augroup,
+  callback = stop_nerdtree_watcher,
+})
+
+-- ── User Commands & Keymaps (6 core keys; everything else lives in <Space>pt) ─
 
 local SUBCOMMANDS = {
   toggle  = function() M.toggle() end,
   pause   = function() M.toggle_pause() end,
   hub     = function() M.tree() end,
   review  = function() M.review() end,
-  steer   = function() M.steer(false) end,
+  model   = function() M.pick_model() end,
+  ask     = function() M.ask(false) end,
   explain = function() M.explain(false) end,
+  steer   = function() M.steer(false) end,
   diff    = function() M.diff() end,
   tmux    = function() M.pick_tmux_target() end,
   clear   = function() M.clear() end,
@@ -2156,6 +3496,17 @@ vim.api.nvim_create_user_command("Pair", function(o)
   local cmd, rest = raw:match("^(%S+)%s*(.*)$")
   if cmd == "review" then
     M.review(rest ~= "" and rest or nil)
+  elseif cmd == "model" and rest ~= "" then
+    local cli_arg, model_arg = rest:match("^(%S+)%s*(.*)$")
+    if cli_arg and vim.fn.executable(cli_arg) == 1 then
+      state.cli = cli_arg
+      state.model = model_arg ~= "" and model_arg or nil
+      save_settings()
+      if refresh_panel then refresh_panel() end
+      notify("⚡ Pair harness set → " .. active_cli_label())
+    else
+      notify("CLI not found on PATH: " .. tostring(cli_arg), vim.log.levels.WARN)
+    end
   elseif SUBCOMMANDS[cmd] then
     SUBCOMMANDS[cmd]()
   else
@@ -2178,9 +3529,11 @@ end, { nargs = "?" })
 vim.keymap.set("n", "<leader>pp", M.toggle, { silent = true, desc = "Pair: Toggle live follow" })
 vim.keymap.set("n", "<leader>pt", M.tree, { silent = true, desc = "Pair: Open hub (files, notes, actions)" })
 vim.keymap.set("n", "<leader>pr", function() M.review() end, { silent = true, desc = "Pair: Review full diff" })
-vim.keymap.set("n", "<leader>ps", function() M.steer(false) end, { silent = true, desc = "Pair: Steer line" })
-vim.keymap.set("x", "<leader>ps", function() M.steer(true) end, { silent = true, desc = "Pair: Steer selection" })
-vim.keymap.set("n", "<leader>pe", function() M.explain(false) end, { silent = true, desc = "Pair: Explain / ask line (async AI)" })
-vim.keymap.set("x", "<leader>pe", function() M.explain(true) end, { silent = true, desc = "Pair: Explain / ask selection (async AI)" })
+vim.keymap.set("n", "<leader>pa", function() M.ask(false) end, { silent = true, desc = "Pair: Ask about line (async AI)" })
+vim.keymap.set("x", "<leader>pa", function() M.ask(true) end, { silent = true, desc = "Pair: Ask about selection (async AI)" })
+vim.keymap.set("n", "<leader>pe", function() M.explain(false) end, { silent = true, desc = "Pair: Explain line (async AI)" })
+vim.keymap.set("x", "<leader>pe", function() M.explain(true) end, { silent = true, desc = "Pair: Explain selection (async AI)" })
+vim.keymap.set("n", "<leader>ps", function() M.steer(false) end, { silent = true, desc = "Pair: Steer line (live edit)" })
+vim.keymap.set("x", "<leader>ps", function() M.steer(true) end, { silent = true, desc = "Pair: Steer selection (live edit)" })
 
 return M

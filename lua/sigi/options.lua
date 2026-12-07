@@ -1,5 +1,5 @@
 local options = {
-  autochdir=true,
+  autochdir = false,                       -- keep cwd anchored to repo root (for Harpoon & Telescope)
   backup = false,                          -- creates a backup file
   clipboard = "unnamedplus",               -- allows neovim to access the system clipboard
   cmdheight = 2,                           -- more space in the neovim command line for displaying messages
@@ -41,6 +41,9 @@ vim.opt.shortmess:append "c"
 for k, v in pairs(options) do
   vim.opt[k] = v
 end
+
+-- Anchor vim-rooter strictly to .git so nested package.json/Makefile subdirs never split Harpoon/Telescope
+vim.g.rooter_patterns = { ".git" }
 
 vim.cmd "set whichwrap+=<,>,[,],h,l"
 vim.cmd [[set iskeyword+=-]]
