@@ -54,7 +54,7 @@ return packer.startup(function(use)
   use "hrsh7th/cmp-cmdline" -- cmdline completions
   use "hrsh7th/cmp-nvim-lsp" -- more cmp tools
   use "saadparwaiz1/cmp_luasnip" -- snippet completions
-  use "neoclide/coc-tsserver"
+  -- coc-tsserver is managed by coc.nvim via g:coc_global_extensions in coc.vim
 
   use {'fatih/vim-go', run = ':GoUpdateBinaries'}
 

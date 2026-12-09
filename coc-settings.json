@@ -1,0 +1,6 @@
+{
+  "tsserver.useLocalTsdk": true,
+  "tsserver.maxTsServerMemory": 4096,
+  "tsserver.implicitProjectConfig.strict": false,
+  "tsserver.implicitProjectConfig.strictNullChecks": false
+}

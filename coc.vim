@@ -46,9 +46,12 @@ inoremap <expr> <cr> pumvisible() ? "\<C-y>" : "\<C-g>u\<CR>"
 nmap <silent> [g <Plug>(coc-diagnostic-prev)
 nmap <silent> ]g <Plug>(coc-diagnostic-next)
 
+" Auto-install required CoC language extensions
+let g:coc_global_extensions = ['coc-tsserver']
+
 " Keys for gotos.
-" Add any filetype with an lsp to this au.
-autocmd FileType c,cpp nmap <silent> gd <Plug>(coc-declaration)
+nmap <silent> gd <Plug>(coc-definition)
+autocmd FileType c,cpp nmap <silent> <buffer> gd <Plug>(coc-declaration)
 nmap <silent> gw <Plug>(coc-type-definition)
 nmap <silent> gy <Plug>(coc-definition)
 nmap <silent> gr <Plug>(coc-references)
