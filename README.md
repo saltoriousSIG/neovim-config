@@ -1,4 +1,4 @@
-# Neovim Config — Agent Pair-Programming Edition
+# Neovim Config — Agent Pair-Programming Dotfiles
 
 A Neovim 0.10+ configuration built for working live alongside coding agents (**Claude Code**, **Antigravity (`agy`)**, **Codex**). Watch agent edits stream into your editor in real time, flip through touched files via Harpoon, review clean side-by-side diffs, ask questions or get explanations on any line asynchronously, and apply targeted live steers without breaking your flow.
 
