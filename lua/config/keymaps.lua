@@ -10,6 +10,14 @@ keymap("", "<Space>", "<Nop>", opts)
 vim.g.mapleader = " "
 vim.g.maplocalleader = " "
 
+-- Copilot
+vim.g.copilot_no_tab_map = true
+
+vim.keymap.set('i', '<C-a>', 'copilot#Accept("\\<CR>")', {
+  expr = true,
+  replace_keycodes = false
+})
+
 -- Modes
 --   normal_mode = "n",
 --   insert_mode = "i",

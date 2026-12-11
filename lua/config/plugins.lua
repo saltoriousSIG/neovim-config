@@ -68,6 +68,9 @@ return packer.startup(function(use)
   --vim rooter using to have telescope search through the correct directiories
   use "airblade/vim-rooter" 
 
+  --copilot
+  use "github/copilot.vim"
+
   --coc
   use {'neoclide/coc.nvim', branch = 'release'}
   -- snippets
